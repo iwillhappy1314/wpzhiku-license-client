@@ -853,13 +853,24 @@ class LicenseClient
             return $reply;
         }
 
+        $is_own_target = $this->is_own_upgrade_target($hook_extra);
         $requested = $this->parse_own_download_package($package);
         if ($requested === null) {
+            if ($is_own_target && !$this->is_local_package_file($package)) {
+                return $this->make_wp_error(
+                    'wpzhiku_untrusted_download_url',
+                    '更新包下载地址不受信任或与当前产品不匹配，已中止安装。'
+                );
+            }
+
             return $reply;
         }
 
         if ($this->update_checker === null || !method_exists($this->update_checker, 'requestInfo')) {
-            return $reply;
+            return $this->make_wp_error(
+                'wpzhiku_update_checker_unavailable',
+                '更新校验组件未就绪，已中止安装。'
+            );
         }
 
         $this->last_update_metadata = [];
@@ -970,6 +981,103 @@ class LicenseClient
         if (function_exists('add_filter')) {
             add_filter('upgrader_pre_download', [$this, 'pre_download_package'], 10, 4);
         }
+    }
+
+    /**
+     * 判断 WordPress 当前更新任务（$hook_extra）是否指向本插件或本主题。
+     *
+     * @param array $hook_extra upgrader_pre_download 传入的 $hook_extra。
+     * @return bool
+     */
+    private function is_own_upgrade_target(array $hook_extra): bool
+    {
+        $product_slug = strtolower(trim($this->config->product_slug()));
+        $expected_type = $this->get_expected_release_type();
+        $candidate_slugs = [];
+
+        if ($product_slug !== '') {
+            $candidate_slugs[] = $product_slug;
+        }
+
+        if (is_object($this->update_checker) && isset($this->update_checker->slug) && is_string($this->update_checker->slug)) {
+            $puc_slug = strtolower(trim($this->update_checker->slug));
+            if ($puc_slug !== '') {
+                $candidate_slugs[] = $puc_slug;
+            }
+        }
+
+        $candidate_slugs = array_values(array_unique($candidate_slugs));
+
+        if (isset($hook_extra['plugin']) && is_string($hook_extra['plugin']) && trim($hook_extra['plugin']) !== '') {
+            if ($expected_type === 'theme') {
+                return false;
+            }
+
+            $plugin_id = strtolower(ltrim(str_replace('\\', '/', trim($hook_extra['plugin'])), '/'));
+
+            if (is_object($this->update_checker) && isset($this->update_checker->pluginFile) && is_string($this->update_checker->pluginFile)) {
+                $raw_file = trim($this->update_checker->pluginFile);
+                if ($raw_file !== '') {
+                    $normalized_file = strtolower(ltrim(str_replace('\\', '/', $raw_file), '/'));
+                    if ($plugin_id === $normalized_file) {
+                        return true;
+                    }
+
+                    if (function_exists('plugin_basename')) {
+                        $basename = strtolower(ltrim(str_replace('\\', '/', (string) plugin_basename($raw_file)), '/'));
+                        if ($plugin_id === $basename) {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            $plugin_slug = strpos($plugin_id, '/') !== false
+                ? (string) strstr($plugin_id, '/', true)
+                : (string) pathinfo($plugin_id, PATHINFO_FILENAME);
+
+            return $plugin_slug !== '' && in_array($plugin_slug, $candidate_slugs, true);
+        }
+
+        if (isset($hook_extra['theme']) && is_string($hook_extra['theme']) && trim($hook_extra['theme']) !== '') {
+            if ($expected_type === 'plugin') {
+                return false;
+            }
+
+            $theme_slug = strtolower(trim($hook_extra['theme']));
+
+            if (in_array($theme_slug, $candidate_slugs, true)) {
+                return true;
+            }
+
+            if (is_object($this->update_checker) && isset($this->update_checker->stylesheet) && is_string($this->update_checker->stylesheet)) {
+                return strtolower(trim($this->update_checker->stylesheet)) === $theme_slug;
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    /**
+     * 判断传入的更新包路径是否为本地已存在的临时文件（如管理员手动上传 ZIP），而非远程 URL。
+     *
+     * @param string $package 更新包路径或 URL。
+     * @return bool
+     */
+    private function is_local_package_file(string $package): bool
+    {
+        $trimmed = trim($package);
+        if ($trimmed === '') {
+            return false;
+        }
+
+        if (preg_match('#^[a-z][a-z0-9+\-.]*://#i', $trimmed) || strpos($trimmed, '//') === 0) {
+            return false;
+        }
+
+        return is_file($trimmed);
     }
 
     /**
@@ -1122,7 +1230,7 @@ class LicenseClient
     }
 
     /**
-     * 下载远程更新包至临时文件。
+     * 下载远程更新包至临时文件，并严格校验所有 HTTP 重定向目标均为受信任的 HTTPS 域名。
      *
      * @param string $url 下载地址。
      * @return string|\WP_Error
@@ -1133,11 +1241,128 @@ class LicenseClient
             return call_user_func($this->downloader, $url);
         }
 
+        if (
+            function_exists('wp_safe_remote_get')
+            && function_exists('wp_tempnam')
+            && function_exists('wp_remote_retrieve_response_code')
+            && function_exists('wp_remote_retrieve_header')
+        ) {
+            $current_url = $url;
+            $max_redirects = 3;
+
+            for ($attempt = 0; $attempt <= $max_redirects; $attempt++) {
+                $tmp_file = wp_tempnam($current_url);
+                if (!is_string($tmp_file) || $tmp_file === '') {
+                    return $this->make_wp_error('wpzhiku_download_failed', '无法创建更新包临时文件。');
+                }
+
+                $response = wp_safe_remote_get($current_url, [
+                    'timeout'     => 300,
+                    'redirection' => 0,
+                    'stream'      => true,
+                    'filename'    => $tmp_file,
+                ]);
+
+                if ($this->is_wp_error_value($response)) {
+                    @unlink($tmp_file);
+                    return $response;
+                }
+
+                $status_code = (int) wp_remote_retrieve_response_code($response);
+
+                if ($status_code >= 300 && $status_code < 400) {
+                    @unlink($tmp_file);
+
+                    if ($attempt >= $max_redirects) {
+                        return $this->make_wp_error(
+                            'wpzhiku_too_many_redirects',
+                            '更新包下载重定向次数过多，已中止安装。'
+                        );
+                    }
+
+                    $location = trim((string) wp_remote_retrieve_header($response, 'location'));
+                    $next_url = $this->resolve_trusted_redirect_url($location, $current_url);
+
+                    if ($next_url === null) {
+                        return $this->make_wp_error(
+                            'wpzhiku_untrusted_redirect',
+                            '更新包下载被重定向至不受信任的地址，已中止安装。'
+                        );
+                    }
+
+                    $current_url = $next_url;
+                    continue;
+                }
+
+                if ($status_code !== 200) {
+                    @unlink($tmp_file);
+                    return $this->make_wp_error(
+                        'wpzhiku_download_failed',
+                        sprintf('下载更新包失败（HTTP %d）。', $status_code)
+                    );
+                }
+
+                return $tmp_file;
+            }
+        }
+
         if (function_exists('download_url')) {
             return download_url($url);
         }
 
         return $this->make_wp_error('wpzhiku_downloader_unavailable', '当前环境不支持 download_url()。');
+    }
+
+    /**
+     * 解析并校验下载重定向目标 URL，仅允许跳转到受信任更新服务器列表内的 HTTPS 地址。
+     *
+     * @param string $location    HTTP Location 响应头。
+     * @param string $current_url 当前请求 URL。
+     * @return string|null 合法时返回绝对 HTTPS URL，否则返回 null。
+     */
+    private function resolve_trusted_redirect_url(string $location, string $current_url): ?string
+    {
+        $location = trim($location);
+        if ($location === '') {
+            return null;
+        }
+
+        $base = function_exists('wp_parse_url') ? wp_parse_url($current_url) : parse_url($current_url);
+        if (!is_array($base) || empty($base['host'])) {
+            return null;
+        }
+
+        if (strpos($location, '//') === 0) {
+            $location = 'https:' . $location;
+        } elseif (!preg_match('#^[a-z][a-z0-9+\-.]*://#i', $location)) {
+            $base_scheme = strtolower((string) ($base['scheme'] ?? 'https'));
+            $base_host = (string) $base['host'];
+            $base_port = isset($base['port']) ? ':' . (int) $base['port'] : '';
+            if (strpos($location, '/') === 0) {
+                $location = $base_scheme . '://' . $base_host . $base_port . $location;
+            } else {
+                $base_dir = rtrim(dirname((string) ($base['path'] ?? '/')), '/');
+                $location = $base_scheme . '://' . $base_host . $base_port . $base_dir . '/' . $location;
+            }
+        }
+
+        $parsed = function_exists('wp_parse_url') ? wp_parse_url($location) : parse_url($location);
+        if (!is_array($parsed)) {
+            return null;
+        }
+
+        $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
+        $host = strtolower(trim((string) ($parsed['host'] ?? '')));
+
+        if ($scheme !== 'https' || $host === '') {
+            return null;
+        }
+
+        if (!in_array($host, $this->get_trusted_update_hosts(), true)) {
+            return null;
+        }
+
+        return $location;
     }
 
     /**

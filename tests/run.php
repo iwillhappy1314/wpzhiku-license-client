@@ -351,6 +351,138 @@ $pre_bad = $client->pre_download_package(false, 'https://api.wpcio.com/api/plugi
 assert_same('wpzhiku_checksum_mismatch', is_array($pre_bad) ? ($pre_bad['code'] ?? '') : '', 'pre_download_package rejects mismatched SHA-256');
 assert_same(false, file_exists($tmp_zip), 'mismatched temp package file is deleted');
 
+// 更新入口兜底：属于本插件但原始下载地址来自不可信服务器时，必须直接返回错误而非 false 放行默认下载
+$pre_untrusted_own = $client->pre_download_package(
+    false,
+    'https://evil.example.com/malicious.zip',
+    null,
+    ['plugin' => 'wc-jushuitan-sync/wc-jushuitan-sync.php', 'type' => 'plugin', 'action' => 'update']
+);
+assert_same('wpzhiku_untrusted_download_url', is_array($pre_untrusted_own) ? ($pre_untrusted_own['code'] ?? '') : '', 'pre_download_package blocks untrusted remote URL for own plugin');
+
+$pre_untrusted_http_own = $client->pre_download_package(
+    false,
+    'http://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0',
+    null,
+    ['plugin' => 'wc-jushuitan-sync/wc-jushuitan-sync.php', 'type' => 'plugin', 'action' => 'update']
+);
+assert_same('wpzhiku_untrusted_download_url', is_array($pre_untrusted_http_own) ? ($pre_untrusted_http_own['code'] ?? '') : '', 'pre_download_package blocks non-HTTPS URL for own plugin');
+
+// 其他插件的远程更新不得被误拦，仍应返回 false 交由 WordPress 默认流程处理
+$pre_other_plugin = $client->pre_download_package(
+    false,
+    'https://downloads.wordpress.org/plugin/woocommerce.9.0.0.zip',
+    null,
+    ['plugin' => 'woocommerce/woocommerce.php', 'type' => 'plugin', 'action' => 'update']
+);
+assert_same(false, $pre_other_plugin, 'pre_download_package ignores unrelated plugins');
+
+// 手动上传的本地 ZIP 临时文件不误拦
+$local_manual_zip = tempnam(sys_get_temp_dir(), 'wpzhiku_local_');
+file_put_contents($local_manual_zip, 'local-manual-zip');
+$pre_local_zip = $client->pre_download_package(
+    false,
+    $local_manual_zip,
+    null,
+    ['plugin' => 'wc-jushuitan-sync/wc-jushuitan-sync.php', 'type' => 'plugin', 'action' => 'install']
+);
+@unlink($local_manual_zip);
+assert_same(false, $pre_local_zip, 'pre_download_package allows existing local zip file for manual upload');
+
+// 重定向校验：下载过程中重定向到不可信域名或 HTTP 时必须拒绝，重定向到受信任 HTTPS 域名可继续并通过 SHA-256 校验
+$GLOBALS['__wpzhiku_test_http_get'] = null;
+if (!function_exists('wp_tempnam')) {
+    function wp_tempnam(string $filename = ''): string
+    {
+        return (string) tempnam(sys_get_temp_dir(), 'wpzhiku_dl_');
+    }
+}
+if (!function_exists('wp_safe_remote_get')) {
+    function wp_safe_remote_get(string $url, array $args = [])
+    {
+        return ($GLOBALS['__wpzhiku_test_http_get'])($url, $args);
+    }
+}
+if (!function_exists('wp_remote_retrieve_response_code')) {
+    function wp_remote_retrieve_response_code(array $response): int
+    {
+        return (int) ($response['response']['code'] ?? 0);
+    }
+}
+if (!function_exists('wp_remote_retrieve_header')) {
+    function wp_remote_retrieve_header(array $response, string $header): string
+    {
+        $headers = $response['headers'] ?? [];
+        foreach ($headers as $k => $v) {
+            if (strtolower((string) $k) === strtolower($header)) {
+                return (string) $v;
+            }
+        }
+        return '';
+    }
+}
+
+$redirect_client = new LicenseClient($config, null, static fn (): int => $now, null);
+$redirect_client->attach_to_update_checker($fake_puc);
+
+$fake_puc->version = '2.0.0';
+$fake_puc->download_url = 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=9999999999&sig=ok';
+$fake_puc->sha = $valid_sha;
+
+// 1) 重定向到陌生域名 -> 拒绝
+$GLOBALS['__wpzhiku_test_http_get'] = static function (string $url, array $args): array {
+    return [
+        'response' => ['code' => 302],
+        'headers'  => ['Location' => 'https://evil.example.com/malicious.zip'],
+    ];
+};
+$pre_redir_evil = $redirect_client->pre_download_package(
+    false,
+    'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired',
+    null,
+    ['plugin' => 'wc-jushuitan-sync/wc-jushuitan-sync.php', 'type' => 'plugin', 'action' => 'update']
+);
+assert_same('wpzhiku_untrusted_redirect', is_array($pre_redir_evil) ? ($pre_redir_evil['code'] ?? '') : '', 'download rejects redirect to untrusted host');
+
+// 2) 重定向到非 HTTPS -> 拒绝
+$GLOBALS['__wpzhiku_test_http_get'] = static function (string $url, array $args): array {
+    return [
+        'response' => ['code' => 302],
+        'headers'  => ['Location' => 'http://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0'],
+    ];
+};
+$pre_redir_http = $redirect_client->pre_download_package(
+    false,
+    'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired',
+    null,
+    ['plugin' => 'wc-jushuitan-sync/wc-jushuitan-sync.php', 'type' => 'plugin', 'action' => 'update']
+);
+assert_same('wpzhiku_untrusted_redirect', is_array($pre_redir_http) ? ($pre_redir_http['code'] ?? '') : '', 'download rejects redirect to HTTP URL');
+
+// 3) 重定向到同受信任 HTTPS 域名 -> 允许并完成 SHA-256 校验
+$redir_step = 0;
+$GLOBALS['__wpzhiku_test_http_get'] = static function (string $url, array $args) use (&$redir_step): array {
+    $redir_step++;
+    if ($redir_step === 1) {
+        return [
+            'response' => ['code' => 302],
+            'headers'  => ['Location' => 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=9999999999&sig=ok2'],
+        ];
+    }
+    file_put_contents((string) $args['filename'], 'valid-package-content');
+    return ['response' => ['code' => 200], 'headers' => []];
+};
+$pre_redir_ok = $redirect_client->pre_download_package(
+    false,
+    'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired',
+    null,
+    ['plugin' => 'wc-jushuitan-sync/wc-jushuitan-sync.php', 'type' => 'plugin', 'action' => 'update']
+);
+assert_same(true, is_string($pre_redir_ok) && is_file($pre_redir_ok), 'download follows redirect on trusted HTTPS host and verifies SHA-256');
+if (is_string($pre_redir_ok)) {
+    @unlink($pre_redir_ok);
+}
+
 // P2-06：直接替换本地授权码（未走激活流程）后 is_active() 必须立即返回 false
 update_option('_jst_license_key', 'WPZK-TAMPERED-9999-9999-9999');
 assert_same(false, $client->is_active(), 'tampered local license_key fails key_hash consistency check');
