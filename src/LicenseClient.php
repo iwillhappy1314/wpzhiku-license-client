@@ -139,8 +139,20 @@ class LicenseClient
             return false;
         }
 
+        $bound_slug = isset($status['product_slug']) ? trim((string) $status['product_slug']) : '';
+        if ($bound_slug !== '' && $bound_slug !== $this->config->product_slug()) {
+            return false;
+        }
+
+        $key_hash = isset($status['key_hash']) ? trim((string) $status['key_hash']) : '';
+        $expected_key_hash = hash('sha256', $license_key);
+        if ($key_hash !== '' && !hash_equals($key_hash, $expected_key_hash)) {
+            return false;
+        }
+
         $last_verified_at = isset($status['last_verified_at']) ? (int) $status['last_verified_at'] : 0;
         $now = $this->now();
+        $needs_migration_save = false;
 
         if ($last_verified_at <= 0) {
             // 兼容 v1 平滑迁移：将首次运行 v2 视为刚满一个刷新周期，保持有效并立即安排后台刷新
@@ -149,8 +161,22 @@ class LicenseClient
             if ($bound_domain === '' && $current_domain !== '') {
                 $status['domain'] = $current_domain;
             }
-            update_option($this->config->status_option_name(), $status);
             $last_verified_at = $migrated_at;
+            $needs_migration_save = true;
+        }
+
+        if ($key_hash === '') {
+            $status['key_hash'] = $expected_key_hash;
+            $needs_migration_save = true;
+        }
+
+        if ($bound_slug === '') {
+            $status['product_slug'] = $this->config->product_slug();
+            $needs_migration_save = true;
+        }
+
+        if ($needs_migration_save) {
+            update_option($this->config->status_option_name(), $status);
         }
 
         $max_age = $this->config->refresh_interval() + $this->config->grace_period();
@@ -361,6 +387,8 @@ class LicenseClient
                 'is_trial'             => !empty($license['is_trial']) || strpos($normalized_key, 'TRIAL-') === 0,
                 'code'                 => (string) ($body['code'] ?? 'activated'),
                 'message'              => (string) ($body['message'] ?? '授权激活成功。'),
+                'product_slug'         => $this->config->product_slug(),
+                'key_hash'             => hash('sha256', $normalized_key),
                 'domain'               => $bound_domain !== '' ? $bound_domain : $domain,
                 'activation_limit'     => (int) ($license['activation_limit'] ?? 1),
                 'active_domains_count' => (int) ($license['active_domains_count'] ?? 1),
@@ -413,6 +441,17 @@ class LicenseClient
             'domain'       => $domain,
         ]);
 
+        // 防止并发换码竞态：写入前重新核对当前已保存的授权码与站点域名是否仍与发起请求时一致
+        $latest_key = $this->get_fresh_license_key();
+        $latest_domain = $this->get_site_domain();
+        if ($latest_key !== $license_key || $latest_domain !== $domain) {
+            return [
+                'success' => false,
+                'code'    => 'stale_refresh_discarded',
+                'message' => '授权配置已在刷新期间变更，已忽略旧校验结果。',
+            ];
+        }
+
         $now = $this->now();
         $status = $this->get_status();
 
@@ -444,6 +483,8 @@ class LicenseClient
                 'is_trial'             => !empty($license['is_trial']) || strpos($license_key, 'TRIAL-') === 0,
                 'code'                 => $code,
                 'message'              => (string) ($body['message'] ?? '授权有效。'),
+                'product_slug'         => $this->config->product_slug(),
+                'key_hash'             => hash('sha256', $license_key),
                 'domain'               => $bound_domain !== '' ? $bound_domain : $domain,
                 'activation_limit'     => (int) ($license['activation_limit'] ?? ($status['activation_limit'] ?? 1)),
                 'active_domains_count' => (int) ($license['active_domains_count'] ?? ($status['active_domains_count'] ?? 1)),
@@ -469,6 +510,8 @@ class LicenseClient
                 'is_trial'         => strpos($license_key, 'TRIAL-') === 0,
                 'code'             => $code,
                 'message'          => $message,
+                'product_slug'     => $this->config->product_slug(),
+                'key_hash'         => hash('sha256', $license_key),
                 'domain'           => $domain,
                 'expires_at'       => $license['expires_at'] ?? ($status['expires_at'] ?? null),
                 'last_verified_at' => $now,
@@ -618,6 +661,8 @@ class LicenseClient
                 'is_trial'             => true,
                 'code'                 => (string) ($body['code'] ?? 'trial_started'),
                 'message'              => (string) ($body['message'] ?? '免费试用已开启。'),
+                'product_slug'         => $this->config->product_slug(),
+                'key_hash'             => hash('sha256', $trial_key),
                 'domain'               => $bound_domain !== '' ? $bound_domain : $domain,
                 'activation_limit'     => (int) ($license['activation_limit'] ?? 1),
                 'active_domains_count' => (int) ($license['active_domains_count'] ?? 1),
@@ -792,19 +837,24 @@ class LicenseClient
     }
 
     /**
-     * 在 WordPress 执行更新包下载前，重新获取未过期的短期签名链接并校验安装包 SHA-256。
+     * 在 WordPress 执行更新包下载前，校验可信来源、重新获取短期签名链接、核验目标版本并强制校验 SHA-256。
      *
      * 挂接 WordPress `upgrader_pre_download` 过滤器。
      *
-     * @param bool|string|\WP_Error $reply    过滤器已有返回值。
-     * @param string                $package  待下载包 URL。
-     * @param mixed                 $upgrader WP_Upgrader 实例。
+     * @param bool|string|\WP_Error $reply      过滤器已有返回值。
+     * @param string                $package    待下载包 URL。
+     * @param mixed                 $upgrader   WP_Upgrader 实例。
      * @param array                 $hook_extra 附加信息。
      * @return bool|string|\WP_Error
      */
     public function pre_download_package($reply, string $package, $upgrader = null, array $hook_extra = [])
     {
-        if ($reply !== false || !$this->is_own_download_package($package)) {
+        if ($reply !== false) {
+            return $reply;
+        }
+
+        $requested = $this->parse_own_download_package($package);
+        if ($requested === null) {
             return $reply;
         }
 
@@ -829,6 +879,46 @@ class LicenseClient
             );
         }
 
+        $fresh_parsed = $this->parse_own_download_package($fresh_url);
+        if (
+            $fresh_parsed === null
+            || $fresh_parsed['host'] !== $requested['host']
+            || $fresh_parsed['type'] !== $requested['type']
+        ) {
+            return $this->make_wp_error(
+                'wpzhiku_untrusted_download_url',
+                '刷新后的更新包地址不受信任或与当前产品不匹配，已中止安装。'
+            );
+        }
+
+        $fresh_version = (string) ($this->last_update_metadata['version'] ?? '');
+        if ($fresh_version === '' && is_object($fresh_info) && !empty($fresh_info->version)) {
+            $fresh_version = (string) $fresh_info->version;
+        }
+        if ($fresh_version === '') {
+            $fresh_version = $fresh_parsed['version'];
+        }
+
+        if ($fresh_version !== $requested['version'] || $fresh_parsed['version'] !== $requested['version']) {
+            $this->flush_update_cache();
+            return $this->make_wp_error(
+                'wpzhiku_version_changed',
+                sprintf(
+                    '更新服务器已发布新版本 %s（当前计划安装 %s），请刷新更新列表后重新执行更新。',
+                    $fresh_version,
+                    $requested['version']
+                )
+            );
+        }
+
+        $expected_sha256 = strtolower(trim((string) ($this->last_update_metadata['sha256'] ?? '')));
+        if ($expected_sha256 === '' || !preg_match('/^[a-f0-9]{64}$/', $expected_sha256)) {
+            return $this->make_wp_error(
+                'wpzhiku_missing_checksum',
+                '更新元数据缺少有效的 SHA-256 校验值，已中止安装。'
+            );
+        }
+
         $tmp_file = $this->download_file($fresh_url);
 
         if ($this->is_wp_error_value($tmp_file)) {
@@ -839,16 +929,13 @@ class LicenseClient
             return $this->make_wp_error('wpzhiku_download_failed', '下载更新包失败。');
         }
 
-        $expected_sha256 = (string) ($this->last_update_metadata['sha256'] ?? '');
-        if ($expected_sha256 !== '' && preg_match('/^[a-f0-9]{64}$/', $expected_sha256)) {
-            $actual_sha256 = hash_file('sha256', $tmp_file);
-            if ($actual_sha256 === false || !hash_equals($expected_sha256, strtolower($actual_sha256))) {
-                @unlink($tmp_file);
-                return $this->make_wp_error(
-                    'wpzhiku_checksum_mismatch',
-                    '更新包完整性校验（SHA-256）失败，已中止安装。'
-                );
-            }
+        $actual_sha256 = hash_file('sha256', $tmp_file);
+        if ($actual_sha256 === false || !hash_equals($expected_sha256, strtolower($actual_sha256))) {
+            @unlink($tmp_file);
+            return $this->make_wp_error(
+                'wpzhiku_checksum_mismatch',
+                '更新包完整性校验（SHA-256）失败，已中止安装。'
+            );
         }
 
         return $tmp_file;
@@ -886,20 +973,152 @@ class LicenseClient
     }
 
     /**
-     * 判断待下载 URL 是否属于本产品的更新包下载路径。
+     * 解析并校验待下载 URL 是否来自受信任的 HTTPS 更新服务器且匹配本产品的发布类型与 Slug。
      *
      * @param string $package_url 下载链接。
-     * @return bool
+     * @return array{host: string, type: string, slug: string, version: string}|null
      */
-    private function is_own_download_package(string $package_url): bool
+    private function parse_own_download_package(string $package_url): ?array
     {
-        $path = (string) (function_exists('wp_parse_url')
-            ? wp_parse_url($package_url, PHP_URL_PATH)
-            : parse_url($package_url, PHP_URL_PATH));
+        $parsed = function_exists('wp_parse_url')
+            ? wp_parse_url($package_url)
+            : parse_url($package_url);
+
+        if (!is_array($parsed)) {
+            return null;
+        }
+
+        $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
+        $host = strtolower(trim((string) ($parsed['host'] ?? '')));
+        $path = (string) ($parsed['path'] ?? '');
+
+        if ($scheme !== 'https' || $host === '' || $path === '') {
+            return null;
+        }
+
+        $trusted_hosts = $this->get_trusted_update_hosts();
+        if (!in_array($host, $trusted_hosts, true)) {
+            return null;
+        }
 
         $slug = preg_quote($this->config->product_slug(), '#');
+        if (!preg_match('#^/api/(plugin|theme)/download/' . $slug . '/([^/]+)/?$#', $path, $matches)) {
+            return null;
+        }
 
-        return (bool) preg_match('#/api/(?:plugin|theme)/download/' . $slug . '/[^/]+/?$#', $path);
+        $type = strtolower($matches[1]);
+        $version = rawurldecode($matches[2]);
+        $expected_type = $this->get_expected_release_type();
+
+        if ($expected_type !== '' && $type !== $expected_type) {
+            return null;
+        }
+
+        if ($version === '') {
+            return null;
+        }
+
+        return [
+            'host'    => $host,
+            'type'    => $type,
+            'slug'    => $this->config->product_slug(),
+            'version' => $version,
+        ];
+    }
+
+    /**
+     * 获取受信任的更新服务器主机名列表（优先从 PUC metadataUrl 读取，默认 api.wpcio.com）。
+     *
+     * @return string[]
+     */
+    private function get_trusted_update_hosts(): array
+    {
+        $hosts = [];
+        $metadata_url = $this->get_update_metadata_url();
+
+        if ($metadata_url !== '') {
+            $parsed_host = function_exists('wp_parse_url')
+                ? wp_parse_url($metadata_url, PHP_URL_HOST)
+                : parse_url($metadata_url, PHP_URL_HOST);
+            if (is_string($parsed_host) && trim($parsed_host) !== '') {
+                $hosts[] = strtolower(trim($parsed_host));
+            }
+        }
+
+        if ($hosts === []) {
+            $hosts[] = 'api.wpcio.com';
+        }
+
+        if (function_exists('apply_filters')) {
+            $filtered = apply_filters('wpzhiku_license_client_trusted_update_hosts', $hosts, $this->config->product_slug());
+            if (is_array($filtered)) {
+                $hosts = [];
+                foreach ($filtered as $item) {
+                    $h = strtolower(trim((string) $item));
+                    if ($h !== '') {
+                        $hosts[] = $h;
+                    }
+                }
+            }
+        }
+
+        return array_values(array_unique($hosts));
+    }
+
+    /**
+     * 从 PUC metadataUrl 推断本客户端对应的发布类型（plugin 或 theme）。
+     *
+     * @return string
+     */
+    private function get_expected_release_type(): string
+    {
+        $metadata_url = $this->get_update_metadata_url();
+        if ($metadata_url === '') {
+            return '';
+        }
+
+        $path = (string) (function_exists('wp_parse_url')
+            ? wp_parse_url($metadata_url, PHP_URL_PATH)
+            : parse_url($metadata_url, PHP_URL_PATH));
+
+        if (preg_match('#^/api/(plugin|theme)/info/#', $path, $matches)) {
+            return strtolower($matches[1]);
+        }
+
+        return '';
+    }
+
+    /**
+     * 读取挂载的 PUC 实例的 metadataUrl。
+     *
+     * @return string
+     */
+    private function get_update_metadata_url(): string
+    {
+        if (!is_object($this->update_checker)) {
+            return '';
+        }
+
+        if (isset($this->update_checker->metadataUrl) && is_string($this->update_checker->metadataUrl)) {
+            return trim($this->update_checker->metadataUrl);
+        }
+
+        return '';
+    }
+
+    /**
+     * 绕过陈旧对象缓存重新读取当前已保存的授权码，用于防止并发换码竞态。
+     *
+     * @return string
+     */
+    private function get_fresh_license_key(): string
+    {
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete($this->config->key_option_name(), 'options');
+            wp_cache_delete('alloptions', 'options');
+        }
+
+        return $this->get_license_key();
     }
 
     /**

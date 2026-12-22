@@ -293,19 +293,22 @@ file_put_contents($tmp_zip, 'valid-package-content');
 $valid_sha = hash_file('sha256', $tmp_zip);
 
 $fake_puc = new class($valid_sha) {
+    public $metadataUrl = 'https://api.wpcio.com/api/plugin/info/wc-jushuitan-sync';
     public $sha;
+    public $version = '2.0.0';
+    public $download_url = 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=9999999999&sig=fresh';
     public $result_filter = null;
     public function __construct(string $sha) { $this->sha = $sha; }
     public function addQueryArgFilter($cb) {}
     public function addHttpRequestArgFilter($cb) {}
     public function addResultFilter($cb) { $this->result_filter = $cb; }
     public function requestInfo() {
-        $info = (object) ['download_url' => 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=9999999999&sig=fresh'];
+        $info = (object) ['version' => $this->version, 'download_url' => $this->download_url];
         if ($this->result_filter !== null) {
             call_user_func($this->result_filter, $info, [
                 'body' => json_encode([
-                    'version' => '2.0.0',
-                    'download_url' => $info->download_url,
+                    'version' => $this->version,
+                    'download_url' => $this->download_url,
                     'sha256' => $this->sha,
                 ]),
             ]);
@@ -319,11 +322,72 @@ $downloaded_file = $tmp_zip;
 $pre_ok = $client->pre_download_package(false, 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired');
 assert_same($tmp_zip, $pre_ok, 'pre_download_package refreshes expired URL and passes matching SHA-256');
 
+// P1-03：其他主机或非 HTTPS 的相同路径不会被本插件拦截
+$other_host = $client->pre_download_package(false, 'https://other-vendor.example.com/api/plugin/download/wc-jushuitan-sync/2.0.0');
+assert_same(false, $other_host, 'other host with same download path is not intercepted');
+$http_only = $client->pre_download_package(false, 'http://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0');
+assert_same(false, $http_only, 'non-HTTPS download URL is not intercepted');
+
+// P1-03：目标版本漂移（原计划 2.0.0，服务端最新 2.1.0）必须中止更新
+$fake_puc->version = '2.1.0';
+$fake_puc->download_url = 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.1.0?expires=9999999999&sig=fresh';
+$ver_drift = $client->pre_download_package(false, 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired');
+assert_same('wpzhiku_version_changed', is_array($ver_drift) ? ($ver_drift['code'] ?? '') : '', 'pre_download_package aborts when server version differs from requested version');
+
+// 恢复版本 2.0.0，测试 SHA-256 缺失或非法必须拒绝
+$fake_puc->version = '2.0.0';
+$fake_puc->download_url = 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=9999999999&sig=fresh';
+$fake_puc->sha = '';
+$missing_sha = $client->pre_download_package(false, 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired');
+assert_same('wpzhiku_missing_checksum', is_array($missing_sha) ? ($missing_sha['code'] ?? '') : '', 'pre_download_package rejects missing SHA-256');
+
+$fake_puc->sha = 'not-valid-hex';
+$invalid_sha = $client->pre_download_package(false, 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired');
+assert_same('wpzhiku_missing_checksum', is_array($invalid_sha) ? ($invalid_sha['code'] ?? '') : '', 'pre_download_package rejects malformed SHA-256');
+
 // SHA-256 不匹配必须拦截并删除临时文件
 $fake_puc->sha = str_repeat('a', 64);
 $pre_bad = $client->pre_download_package(false, 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired');
 assert_same('wpzhiku_checksum_mismatch', is_array($pre_bad) ? ($pre_bad['code'] ?? '') : '', 'pre_download_package rejects mismatched SHA-256');
 assert_same(false, file_exists($tmp_zip), 'mismatched temp package file is deleted');
+
+// P2-06：直接替换本地授权码（未走激活流程）后 is_active() 必须立即返回 false
+update_option('_jst_license_key', 'WPZK-TAMPERED-9999-9999-9999');
+assert_same(false, $client->is_active(), 'tampered local license_key fails key_hash consistency check');
+update_option('_jst_license_key', 'WPZK-PAID-1111-2222-3333');
+assert_same(true, $client->is_active(), 'matching local license_key passes key_hash check');
+
+// P2-05：旧码刷新并发换新码，旧响应（revoked）不得覆盖新激活的授权状态
+$race_client = new LicenseClient(
+    $config,
+    static function (string $url, array $args): array {
+        // 模拟在旧码 /check 请求在途期间，另一请求已成功换绑并写入新码与 active 状态
+        update_option('_jst_license_key', 'WPZK-NEW-8888-8888-8888');
+        update_option('_jst_license_status', [
+            'status'           => 'active',
+            'product_slug'     => 'wc-jushuitan-sync',
+            'key_hash'         => hash('sha256', 'WPZK-NEW-8888-8888-8888'),
+            'domain'           => 'shop.example.com',
+            'expires_at'       => null,
+            'last_verified_at' => 1766400000,
+        ]);
+
+        return [
+            'ok'     => true,
+            'status' => 403,
+            'body'   => ['valid' => false, 'code' => 'license_revoked', 'message' => '旧授权已吊销。'],
+            'error'  => '',
+        ];
+    },
+    static fn (): int => 1766400000
+);
+$race_res = $race_client->refresh();
+assert_same('stale_refresh_discarded', $race_res['code'] ?? '', 'stale refresh response is discarded when license key changed mid-flight');
+assert_same('WPZK-NEW-8888-8888-8888', $race_client->get_license_key(), 'new license key remains intact after stale refresh');
+assert_same(true, $race_client->is_active(), 'new license remains active after stale refresh');
+
+// 恢复测试用原授权码以便测试解绑
+$client->activate('WPZK-PAID-1111-2222-3333');
 
 // 8. 解绑后清除本地授权码，不再向更新服务器发送凭据（P1-05）
 $deact = $client->deactivate();
