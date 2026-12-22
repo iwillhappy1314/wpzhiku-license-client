@@ -1,0 +1,30 @@
+{
+  "name": "wenprise/wpzhiku-license-client",
+  "description": "Reusable WordPress license activation, one-time domain trial, and PUC update-auth client for WPZhiku License Manager.",
+  "type": "library",
+  "keywords": [
+    "wordpress",
+    "woocommerce",
+    "license",
+    "updater",
+    "wpzhiku"
+  ],
+  "homepage": "https://github.com/iwillhappy1314/wpzhiku-license-client",
+  "license": "MIT",
+  "authors": [
+    {
+      "name": "Amos Lee",
+      "email": "iwillhappy1314@gmail.com"
+    }
+  ],
+  "require": {
+    "php": ">=7.4",
+    "ext-json": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "Wenprise\\LicenseClient\\v1\\": "src/"
+    }
+  },
+  "minimum-stability": "stable"
+}
