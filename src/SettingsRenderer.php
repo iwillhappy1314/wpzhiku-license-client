@@ -1,11 +1,11 @@
 <?php
 
-namespace Wenprise\LicenseClient\v1;
+namespace Wenprise\LicenseClient\v2;
 
 /**
- * 可复用的 WordPress 后台授权设置表单处理与渲染器。
+ * 可复用的 WordPress 后台授权设置表单处理与渲染器（v2）。
  *
- * 适用于任何插件或主题设置页的独立「插件授权」Tab。
+ * 支持激活、免费试用、解绑、立即重新验证，以及最后验证时间与网络故障缓冲期提示。
  */
 class SettingsRenderer
 {
@@ -34,7 +34,7 @@ class SettingsRenderer
     }
 
     /**
-     * 处理授权激活、开启试用与解绑表单提交。
+     * 处理授权激活、刷新验证、开启试用与解绑表单提交。
      *
      * @return void
      */
@@ -65,6 +65,8 @@ class SettingsRenderer
                 ? sanitize_text_field(wp_unslash((string) $_POST[$key_field]))
                 : '';
             $result = $this->client->activate($license_key);
+        } elseif ($op === 'refresh') {
+            $result = $this->client->refresh();
         } elseif ($op === 'start_trial' && $config->allow_trial()) {
             $email_field = $this->trial_email_field_name();
             $trial_email = isset($_POST[$email_field])
@@ -202,7 +204,9 @@ class SettingsRenderer
         $is_active = $this->client->is_active();
         $is_trial = $this->client->is_trial();
         $is_expired = $this->client->is_expired();
+        $is_in_grace = $this->client->is_in_grace_period();
         $remaining_days = $this->client->get_remaining_days();
+        $last_verified_at = (int) ($license_status['last_verified_at'] ?? 0);
         $key_field = $this->key_field_name();
         $email_field = $this->trial_email_field_name();
         $op_field = $this->op_field_name();
@@ -234,11 +238,18 @@ class SettingsRenderer
                 $limit_text = $limit === 0 ? sprintf('%d / 不限', $used) : sprintf('%d / %d', $used, $limit);
                 $expires_at = $license_status['expires_at'] ?? null;
                 $expiry_text = ($expires_at === null || $expires_at === '') ? '永久有效' : (string) $expires_at . ' UTC';
+                $verified_text = $last_verified_at > 0 ? gmdate('Y-m-d H:i:s', $last_verified_at) . ' UTC' : '待验证';
                 ?>
                 <p style="color:#555;">
                     绑定额度：<strong><?php echo esc_html($limit_text); ?></strong>
                     <span style="margin-left:16px;">有效期：<strong><?php echo esc_html($expiry_text); ?></strong></span>
+                    <span style="margin-left:16px;">最后验证：<strong><?php echo esc_html($verified_text); ?></strong></span>
                 </p>
+                <?php if ($is_in_grace) : ?>
+                    <p style="color:#996800;background:#fcf9e8;border-left:4px solid #dba617;padding:8px 12px;">
+                        最近一次连接授权服务器失败，当前处于离线缓冲期（剩余约 <?php echo esc_html((string) $this->client->get_grace_remaining_hours()); ?> 小时）。请检查站点网络后点击「立即重新验证」。
+                    </p>
+                <?php endif; ?>
             <?php elseif (!empty($license_status['message'])) : ?>
                 <p style="color:#b32d2e;"><?php echo esc_html((string) $license_status['message']); ?></p>
             <?php endif; ?>
@@ -284,8 +295,19 @@ class SettingsRenderer
                 </table>
                 <p class="submit" style="margin-top:0;padding-top:0;">
                     <button type="submit" name="<?php echo esc_attr($op_field); ?>" value="activate" class="button button-primary">
-                        <?php echo ($is_active && !$is_trial) ? '重新验证 / 更新授权' : '激活授权'; ?>
+                        <?php echo ($is_active && !$is_trial) ? '更换 / 重新激活' : '激活授权'; ?>
                     </button>
+                    <?php if ($is_active) : ?>
+                        <button
+                            type="submit"
+                            name="<?php echo esc_attr($op_field); ?>"
+                            value="refresh"
+                            class="button"
+                            style="margin-left:8px;"
+                        >
+                            立即重新验证
+                        </button>
+                    <?php endif; ?>
                     <?php if (!$is_active && $config->allow_trial()) : ?>
                         <button
                             type="submit"

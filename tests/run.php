@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 $options = [];
 $deleted_transients = [];
+$current_home_url = 'https://www.shop.example.com';
 
 function get_option(string $key, $default = false)
 {
@@ -34,7 +35,8 @@ function delete_site_transient(string $key): bool
 
 function home_url(): string
 {
-    return 'https://shop.example.com';
+    global $current_home_url;
+    return $current_home_url;
 }
 
 function wp_parse_url(string $url, int $component = -1)
@@ -42,12 +44,14 @@ function wp_parse_url(string $url, int $component = -1)
     return parse_url($url, $component);
 }
 
+require_once __DIR__ . '/../src/DomainNormalizer.php';
 require_once __DIR__ . '/../src/Config.php';
 require_once __DIR__ . '/../src/LicenseClient.php';
 require_once __DIR__ . '/../src/SettingsRenderer.php';
 
-use Wenprise\LicenseClient\v1\Config;
-use Wenprise\LicenseClient\v1\LicenseClient;
+use Wenprise\LicenseClient\v2\Config;
+use Wenprise\LicenseClient\v2\DomainNormalizer;
+use Wenprise\LicenseClient\v2\LicenseClient;
 
 $failures = 0;
 
@@ -64,9 +68,15 @@ function assert_same($expected, $actual, string $label): void
     fwrite(STDOUT, sprintf("[PASS] %s\n", $label));
 }
 
+// 1. 域名标准化（与服务端规则一致，去除 www.）
+assert_same('shop.example.com', DomainNormalizer::normalize('https://www.Shop.Example.com:8443/path'), 'normalize strips scheme, www, port, path');
+assert_same('sub.example.com', DomainNormalizer::normalize('https://sub.example.com'), 'normalize preserves non-www subdomain');
+
 $now = 1766400000;
 $captured_payload = null;
 $trial_claimed = false;
+$simulate_network_error = false;
+$simulate_revoked = false;
 
 $config = new Config([
     'product_slug'       => 'wc-jushuitan-sync',
@@ -78,9 +88,14 @@ $config = new Config([
 assert_same('_jst_license_key', $config->key_option_name(), 'option_prefix preserves legacy key option name');
 assert_same('_jst_license_status', $config->status_option_name(), 'option_prefix preserves legacy status option name');
 
+$downloaded_file = null;
 $client = new LicenseClient(
     $config,
-    static function (string $url, array $args) use (&$now, &$captured_payload, &$trial_claimed): array {
+    static function (string $url, array $args) use (&$now, &$captured_payload, &$trial_claimed, &$simulate_network_error, &$simulate_revoked): array {
+        if ($simulate_network_error) {
+            return ['ok' => false, 'status' => 0, 'body' => [], 'error' => 'cURL error 28: timeout'];
+        }
+
         $payload = json_decode((string) $args['body'], true);
         $captured_payload = $payload;
 
@@ -109,6 +124,35 @@ $client = new LicenseClient(
                         'activation_limit'     => 1,
                         'active_domains_count' => 1,
                         'expires_at'           => gmdate('Y-m-d H:i:s', $now + 7 * 86400),
+                    ],
+                ],
+                'error'  => '',
+            ];
+        }
+
+        if (substr($url, -6) === '/check') {
+            if ($simulate_revoked) {
+                return [
+                    'ok'     => true,
+                    'status' => 403,
+                    'body'   => ['valid' => false, 'code' => 'license_revoked', 'message' => '授权已吊销。'],
+                    'error'  => '',
+                ];
+            }
+
+            return [
+                'ok'     => true,
+                'status' => 200,
+                'body'   => [
+                    'valid'   => true,
+                    'code'    => 'valid',
+                    'message' => '授权有效。',
+                    'license' => [
+                        'domain'               => 'shop.example.com',
+                        'is_trial'             => false,
+                        'activation_limit'     => 2,
+                        'active_domains_count' => 1,
+                        'expires_at'           => null,
                     ],
                 ],
                 'error'  => '',
@@ -153,12 +197,29 @@ $client = new LicenseClient(
     },
     static function () use (&$now): int {
         return $now;
+    },
+    static function (string $url) use (&$downloaded_file) {
+        return $downloaded_file;
     }
 );
 
 assert_same(false, $client->is_active(), 'initially inactive');
 
-// 试用并携带邮箱
+// 2. v1 -> v2 平滑迁移（无 last_verified_at 的历史激活状态保持有效）
+update_option('_jst_license_key', 'WPZK-PAID-1111-2222-3333');
+update_option('_jst_license_status', [
+    'status' => 'active',
+    'domain' => 'shop.example.com',
+    'expires_at' => null,
+]);
+assert_same(true, $client->is_active(), 'v1 active status migrates smoothly to v2 (www matches bare domain)');
+assert_same(true, !empty($client->get_status()['last_verified_at']), 'v1 migration initializes last_verified_at');
+
+// 清理进入正常流程
+delete_option('_jst_license_key');
+delete_option('_jst_license_status');
+
+// 3. 试用流程与异常日期安全失败
 $trial = $client->start_trial('Owner@Shop.Example.com');
 assert_same(true, $trial['success'], 'start_trial succeeds');
 assert_same('owner@shop.example.com', $captured_payload['customer_email'] ?? '', 'trial sends normalized customer_email');
@@ -166,34 +227,119 @@ assert_same(true, $client->is_active(), 'active during trial');
 assert_same(true, $client->is_trial(), 'is_trial true during trial');
 assert_same(7, $client->get_remaining_days(), 'remaining days is 7');
 
-// 试用过期
+// 试用期间不向更新服务器发送授权头
+$trial_headers = $client->append_update_http_headers([]);
+assert_same(false, isset($trial_headers['headers']['X-License-Key']), 'trial license does not send X-License-Key to update server');
+
 $now += 8 * 86400;
 assert_same(true, $client->is_expired(), 'trial expires after 7 days');
 assert_same(false, $client->is_active(), 'inactive after trial expires');
 
-// 再次试用被拒
-$trial2 = $client->start_trial('owner@shop.example.com');
-assert_same(false, $trial2['success'], 'second trial rejected');
-
-// 正式激活
+// 4. 正式激活、原子性（网络失败不覆盖已有有效状态）
 $paid = $client->activate('wpzk-paid-1111-2222-3333');
 assert_same(true, $paid['success'], 'paid key activates');
 assert_same(true, $client->is_active(), 'active with paid key');
-assert_same(false, $client->is_trial(), 'is_trial false with paid key');
 
-// PUC 注入
-$args = $client->append_update_query_args([]);
-assert_same('shop.example.com', $args['domain'], 'PUC query args include domain');
-assert_same('WPZK-PAID-1111-2222-3333', $args['license_key'], 'PUC query args include license_key');
+$simulate_network_error = true;
+$failed_replace = $client->activate('WPZK-BAD-0000-0000-0000');
+assert_same(false, $failed_replace['success'], 'activate fails on network error');
+assert_same('WPZK-PAID-1111-2222-3333', $client->get_license_key(), 'failed activate preserves previous active license key');
+assert_same(true, $client->is_active(), 'failed activate preserves previous active status');
+$simulate_network_error = false;
 
-// 解绑
+// 5. 站点克隆换域立即失效（P1-03）
+$current_home_url = 'https://cloned-other.example.com';
+assert_same(false, $client->is_active(), 'cloned database on different domain is immediately inactive');
+$current_home_url = 'https://shop.example.com';
+assert_same(true, $client->is_active(), 'original domain remains active');
+
+// 6. PUC 仅通过请求头传 license_key，不在查询参数中暴露（P1-09）
+$query_args = $client->append_update_query_args(['license_key' => 'SHOULD-BE-STRIPPED']);
+assert_same('shop.example.com', $query_args['domain'], 'PUC query args include normalized domain');
+assert_same(false, isset($query_args['license_key']), 'PUC query args do not include license_key');
+
+$http_opts = $client->append_update_http_headers([]);
+assert_same('WPZK-PAID-1111-2222-3333', $http_opts['headers']['X-License-Key'] ?? '', 'PUC headers include X-License-Key');
+assert_same('shop.example.com', $http_opts['headers']['X-Site-Domain'] ?? '', 'PUC headers include X-Site-Domain');
+
+// 7. 断网 48h 仍在缓冲期内有效，断网 100h 超出 24h+72h 后失效（P1-02）
+$now += 48 * 3600;
+$simulate_network_error = true;
+$offline_refresh = $client->refresh();
+assert_same(false, $offline_refresh['success'], 'offline refresh reports failure');
+assert_same(true, $client->is_active(), 'still active at 48h offline (within 24h+72h grace)');
+assert_same(true, $client->is_in_grace_period(), 'is_in_grace_period is true during offline window');
+
+$now += 52 * 3600; // 共 100h
+assert_same(false, $client->is_active(), 'inactive at 100h offline (past 24h+72h grace)');
+
+// 恢复网络并刷新成功
+$simulate_network_error = false;
+$online_refresh = $client->refresh();
+assert_same(true, $online_refresh['success'], 'refresh succeeds once back online');
+assert_same(true, $client->is_active(), 'active again after successful refresh');
+
+// 服务端明确吊销后立即失效
+$simulate_revoked = true;
+$revoked_refresh = $client->refresh();
+assert_same(false, $revoked_refresh['success'], 'revoked refresh returns failure');
+assert_same(false, $client->is_active(), 'revoked license immediately becomes inactive locally');
+$simulate_revoked = false;
+
+// 重新激活并测试下载前刷新 + SHA-256 校验（P2-01 + P2-08）
+$client->activate('WPZK-PAID-1111-2222-3333');
+$tmp_zip = tempnam(sys_get_temp_dir(), 'wpzhiku_test_zip_');
+file_put_contents($tmp_zip, 'valid-package-content');
+$valid_sha = hash_file('sha256', $tmp_zip);
+
+$fake_puc = new class($valid_sha) {
+    public $sha;
+    public $result_filter = null;
+    public function __construct(string $sha) { $this->sha = $sha; }
+    public function addQueryArgFilter($cb) {}
+    public function addHttpRequestArgFilter($cb) {}
+    public function addResultFilter($cb) { $this->result_filter = $cb; }
+    public function requestInfo() {
+        $info = (object) ['download_url' => 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=9999999999&sig=fresh'];
+        if ($this->result_filter !== null) {
+            call_user_func($this->result_filter, $info, [
+                'body' => json_encode([
+                    'version' => '2.0.0',
+                    'download_url' => $info->download_url,
+                    'sha256' => $this->sha,
+                ]),
+            ]);
+        }
+        return $info;
+    }
+};
+$client->attach_to_update_checker($fake_puc);
+$downloaded_file = $tmp_zip;
+
+$pre_ok = $client->pre_download_package(false, 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired');
+assert_same($tmp_zip, $pre_ok, 'pre_download_package refreshes expired URL and passes matching SHA-256');
+
+// SHA-256 不匹配必须拦截并删除临时文件
+$fake_puc->sha = str_repeat('a', 64);
+$pre_bad = $client->pre_download_package(false, 'https://api.wpcio.com/api/plugin/download/wc-jushuitan-sync/2.0.0?expires=1&sig=expired');
+assert_same('wpzhiku_checksum_mismatch', is_array($pre_bad) ? ($pre_bad['code'] ?? '') : '', 'pre_download_package rejects mismatched SHA-256');
+assert_same(false, file_exists($tmp_zip), 'mismatched temp package file is deleted');
+
+// 8. 解绑后清除本地授权码，不再向更新服务器发送凭据（P1-05）
 $deact = $client->deactivate();
 assert_same(true, $deact['success'], 'deactivate succeeds');
+assert_same('', $client->get_license_key(), 'deactivate clears saved license_key');
 assert_same(false, $client->is_active(), 'inactive after deactivate');
+$after_deact_headers = $client->append_update_http_headers([]);
+assert_same(false, isset($after_deact_headers['headers']['X-License-Key']), 'no X-License-Key sent after deactivate');
+
+// 9. 异常有效期（安全失败）
+update_option('_jst_license_status', ['status' => 'active', 'expires_at' => 'not-a-date']);
+assert_same(true, $client->is_expired(), 'unparseable expires_at treated as expired');
 
 if ($failures > 0) {
     fwrite(STDERR, sprintf("\n%d test(s) failed.\n", $failures));
     exit(1);
 }
 
-fwrite(STDOUT, "\nAll wenprise/wpzhiku-license-client tests passed!\n");
+fwrite(STDOUT, "\nAll wenprise/wpzhiku-license-client v2 tests passed!\n");

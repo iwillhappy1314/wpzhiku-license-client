@@ -1,15 +1,30 @@
 <?php
 
-namespace Wenprise\LicenseClient\v1;
+namespace Wenprise\LicenseClient\v2;
 
 /**
- * WPZhiku 通用插件/主题授权客户端。
+ * WPZhiku 通用插件/主题授权客户端 v2。
  *
- * 负责与 wpzhiku-license-manager REST API 通信（激活、解绑、一次性免费试用），
- * 管理本地状态与到期判断，并为 Plugin Update Checker 注入授权查询参数。
+ * 相比 v1 增强：
+ * - 与服务端一致的域名标准化及本地域名绑定一致性校验；
+ * - 每日定时 + 后台惰性只读刷新（/check），带 72 小时网络故障缓冲期与 v1 平滑迁移；
+ * - 激活原子更新、解绑清除本地授权码；
+ * - PUC 改用 HTTP 请求头传递凭据（仅在已激活时发送）；
+ * - 下载安装前通过 upgrader_pre_download 刷新签名链接并校验 SHA-256。
  */
 class LicenseClient
 {
+    /** @var string[] 服务端明确表示授权已失效的业务错误码 */
+    private const DEFINITIVE_FAILURE_CODES = [
+        'license_revoked',
+        'license_suspended',
+        'expired',
+        'invalid_key',
+        'wrong_product',
+        'domain_not_activated',
+        'trial_domain_mismatch',
+    ];
+
     /** @var Config */
     private $config;
 
@@ -19,18 +34,33 @@ class LicenseClient
     /** @var callable|null */
     private $clock;
 
+    /** @var callable|null */
+    private $downloader;
+
+    /** @var object|null */
+    private $update_checker;
+
+    /** @var array */
+    private $last_update_metadata = [];
+
     /**
      * 初始化授权客户端。
      *
-     * @param Config        $config    插件授权配置。
-     * @param callable|null $http_post 可选 HTTP POST 回调（测试注入）。
-     * @param callable|null $clock     可选时钟回调，返回当前 Unix 时间戳。
+     * @param Config        $config     插件授权配置。
+     * @param callable|null $http_post  可选 HTTP POST 回调（测试注入）。
+     * @param callable|null $clock      可选时钟回调，返回当前 Unix 时间戳。
+     * @param callable|null $downloader 可选下载回调（测试注入）。
      */
-    public function __construct(Config $config, ?callable $http_post = null, ?callable $clock = null)
-    {
+    public function __construct(
+        Config $config,
+        ?callable $http_post = null,
+        ?callable $clock = null,
+        ?callable $downloader = null
+    ) {
         $this->config = $config;
         $this->http_post = $http_post;
         $this->clock = $clock;
+        $this->downloader = $downloader;
     }
 
     /**
@@ -50,19 +80,17 @@ class LicenseClient
      */
     public function get_license_key(): string
     {
-        return strtoupper(trim((string) get_option($this->config->key_option_name(), '')));
+        return DomainNormalizer::normalize_key((string) get_option($this->config->key_option_name(), ''));
     }
 
     /**
-     * 获取当前站点域名。
+     * 获取当前站点标准化域名（去除协议、端口、路径及前导 www.）。
      *
      * @return string
      */
     public function get_site_domain(): string
     {
-        $host = wp_parse_url(home_url(), PHP_URL_HOST);
-
-        return is_string($host) ? strtolower(trim($host)) : '';
+        return DomainNormalizer::normalize((string) home_url());
     }
 
     /**
@@ -80,6 +108,9 @@ class LicenseClient
     /**
      * 判断当前站点是否已处于有效激活（或有效试用）状态。
      *
+     * 校验：授权码非空、状态为 active、未过期、绑定域名与当前站点一致、且未超过验证缓冲期。
+     * 从 v1 升级、缺少 last_verified_at 的历史激活状态会自动平滑补齐起点并触发后台刷新。
+     *
      * @return bool
      */
     public function is_active(): bool
@@ -90,17 +121,88 @@ class LicenseClient
             return true;
         }
 
+        $license_key = $this->get_license_key();
         $status = $this->get_status();
 
-        if ($this->get_license_key() === '' || (($status['status'] ?? '') !== 'active')) {
+        if ($license_key === '' || (($status['status'] ?? '') !== 'active')) {
             return false;
         }
 
-        return !$this->is_expired();
+        if ($this->is_expired()) {
+            return false;
+        }
+
+        $current_domain = $this->get_site_domain();
+        $bound_domain = isset($status['domain']) ? DomainNormalizer::normalize((string) $status['domain']) : '';
+
+        if ($bound_domain !== '' && $current_domain !== '' && $bound_domain !== $current_domain) {
+            return false;
+        }
+
+        $last_verified_at = isset($status['last_verified_at']) ? (int) $status['last_verified_at'] : 0;
+        $now = $this->now();
+
+        if ($last_verified_at <= 0) {
+            // 兼容 v1 平滑迁移：将首次运行 v2 视为刚满一个刷新周期，保持有效并立即安排后台刷新
+            $migrated_at = max(1, $now - $this->config->refresh_interval());
+            $status['last_verified_at'] = $migrated_at;
+            if ($bound_domain === '' && $current_domain !== '') {
+                $status['domain'] = $current_domain;
+            }
+            update_option($this->config->status_option_name(), $status);
+            $last_verified_at = $migrated_at;
+        }
+
+        $max_age = $this->config->refresh_interval() + $this->config->grace_period();
+
+        return ($now - $last_verified_at) <= $max_age;
     }
 
     /**
-     * 判断当前授权（含试用授权）是否已过期。
+     * 判断当前授权是否处于网络故障缓冲期内（已超过刷新周期但仍在缓冲期内）。
+     *
+     * @return bool
+     */
+    public function is_in_grace_period(): bool
+    {
+        $status = $this->get_status();
+        if (($status['status'] ?? '') !== 'active' || empty($status['last_error'])) {
+            return false;
+        }
+
+        $last_verified_at = (int) ($status['last_verified_at'] ?? 0);
+        if ($last_verified_at <= 0) {
+            return false;
+        }
+
+        $elapsed = $this->now() - $last_verified_at;
+        $interval = $this->config->refresh_interval();
+        $max_age = $interval + $this->config->grace_period();
+
+        return $elapsed > $interval && $elapsed <= $max_age;
+    }
+
+    /**
+     * 获取网络故障缓冲期剩余小时数。
+     *
+     * @return int
+     */
+    public function get_grace_remaining_hours(): int
+    {
+        $status = $this->get_status();
+        $last_verified_at = (int) ($status['last_verified_at'] ?? 0);
+        if ($last_verified_at <= 0) {
+            return 0;
+        }
+
+        $deadline = $last_verified_at + $this->config->refresh_interval() + $this->config->grace_period();
+        $remaining = $deadline - $this->now();
+
+        return $remaining <= 0 ? 0 : (int) ceil($remaining / 3600);
+    }
+
+    /**
+     * 判断当前授权（含试用授权）是否已过期（安全失败：非空但无法解析的日期视为已过期）。
      *
      * @return bool
      */
@@ -109,13 +211,26 @@ class LicenseClient
         $status = $this->get_status();
         $expires_at = $status['expires_at'] ?? null;
 
-        if ($expires_at === null || $expires_at === '') {
+        if ($expires_at === null) {
             return false;
         }
 
-        $expiry_timestamp = strtotime((string) $expires_at . ' UTC');
+        $trimmed = trim((string) $expires_at);
+        if ($trimmed === '') {
+            return false;
+        }
 
-        return $expiry_timestamp !== false && $expiry_timestamp < $this->now();
+        if (strpos($trimmed, '0000-00-00') === 0) {
+            return true;
+        }
+
+        $expiry_timestamp = strtotime($trimmed . ' UTC');
+
+        if ($expiry_timestamp === false || $expiry_timestamp <= 0) {
+            return true;
+        }
+
+        return $expiry_timestamp < $this->now();
     }
 
     /**
@@ -135,7 +250,7 @@ class LicenseClient
     }
 
     /**
-     * 获取剩余有效天数（永久有效返回 null，已过期返回 0）。
+     * 获取剩余有效天数（永久有效返回 null，已过期或无效日期返回 0）。
      *
      * @return int|null
      */
@@ -144,13 +259,18 @@ class LicenseClient
         $status = $this->get_status();
         $expires_at = $status['expires_at'] ?? null;
 
-        if ($expires_at === null || $expires_at === '') {
+        if ($expires_at === null || trim((string) $expires_at) === '') {
             return null;
         }
 
-        $expiry_timestamp = strtotime((string) $expires_at . ' UTC');
-        if ($expiry_timestamp === false) {
-            return null;
+        $trimmed = trim((string) $expires_at);
+        if (strpos($trimmed, '0000-00-00') === 0) {
+            return 0;
+        }
+
+        $expiry_timestamp = strtotime($trimmed . ' UTC');
+        if ($expiry_timestamp === false || $expiry_timestamp <= 0) {
+            return 0;
         }
 
         $remaining_seconds = $expiry_timestamp - $this->now();
@@ -187,14 +307,14 @@ class LicenseClient
     }
 
     /**
-     * 向商城服务器激活授权码并绑定当前站点域名。
+     * 向商城服务器激活授权码并绑定当前站点域名（仅在服务端确认成功后原子写入本地授权码和状态）。
      *
      * @param string $license_key 用户输入的授权码。
      * @return array
      */
     public function activate(string $license_key): array
     {
-        $normalized_key = strtoupper(trim($license_key));
+        $normalized_key = DomainNormalizer::normalize_key($license_key);
         $domain = $this->get_site_domain();
 
         if ($normalized_key === '') {
@@ -212,8 +332,6 @@ class LicenseClient
                 'message' => '无法识别当前站点域名。',
             ];
         }
-
-        update_option($this->config->key_option_name(), $normalized_key);
 
         $response = $this->post('/activate', [
             'license_key'  => $normalized_key,
@@ -234,16 +352,23 @@ class LicenseClient
         $license = is_array($body['license'] ?? null) ? $body['license'] : [];
 
         if ($valid) {
+            $now = $this->now();
+            $bound_domain = DomainNormalizer::normalize((string) ($license['domain'] ?? $domain));
+
+            update_option($this->config->key_option_name(), $normalized_key);
             update_option($this->config->status_option_name(), [
                 'status'               => 'active',
                 'is_trial'             => !empty($license['is_trial']) || strpos($normalized_key, 'TRIAL-') === 0,
                 'code'                 => (string) ($body['code'] ?? 'activated'),
                 'message'              => (string) ($body['message'] ?? '授权激活成功。'),
-                'domain'               => (string) ($license['domain'] ?? $domain),
+                'domain'               => $bound_domain !== '' ? $bound_domain : $domain,
                 'activation_limit'     => (int) ($license['activation_limit'] ?? 1),
                 'active_domains_count' => (int) ($license['active_domains_count'] ?? 1),
                 'expires_at'           => $license['expires_at'] ?? null,
-                'updated_at'           => gmdate('Y-m-d H:i:s', $this->now()),
+                'last_verified_at'     => $now,
+                'last_error'           => '',
+                'last_error_at'        => 0,
+                'updated_at'           => gmdate('Y-m-d H:i:s', $now),
             ]);
             $this->flush_update_cache();
 
@@ -256,19 +381,192 @@ class LicenseClient
         }
 
         $error_message = (string) ($body['message'] ?? '授权激活失败，请检查授权码是否正确。');
-        update_option($this->config->status_option_name(), [
-            'status'     => 'inactive',
-            'code'       => (string) ($body['code'] ?? 'invalid'),
-            'message'    => $error_message,
-            'domain'     => $domain,
-            'updated_at' => gmdate('Y-m-d H:i:s', $this->now()),
-        ]);
 
         return [
             'success' => false,
             'code'    => (string) ($body['code'] ?? 'invalid'),
             'message' => $error_message,
         ];
+    }
+
+    /**
+     * 调用服务端只读 /check 接口刷新当前站点授权状态（不消耗额度、不自动激活）。
+     *
+     * @return array
+     */
+    public function refresh(): array
+    {
+        $license_key = $this->get_license_key();
+        $domain = $this->get_site_domain();
+
+        if ($license_key === '' || $domain === '') {
+            return [
+                'success' => false,
+                'code'    => 'missing_credentials',
+                'message' => '尚未配置授权码或无法识别站点域名。',
+            ];
+        }
+
+        $response = $this->post('/check', [
+            'license_key'  => $license_key,
+            'product_slug' => $this->config->product_slug(),
+            'domain'       => $domain,
+        ]);
+
+        $now = $this->now();
+        $status = $this->get_status();
+
+        if (!$response['ok'] || $response['status'] >= 500) {
+            $error = !$response['ok']
+                ? (string) $response['error']
+                : sprintf('授权服务器暂时不可用（HTTP %d）。', (int) $response['status']);
+            $status['last_error'] = $error;
+            $status['last_error_at'] = $now;
+            update_option($this->config->status_option_name(), $status);
+
+            return [
+                'success' => false,
+                'code'    => 'request_failed',
+                'message' => $error,
+            ];
+        }
+
+        $body = $response['body'];
+        $valid = ($response['status'] === 200) && !empty($body['valid']);
+        $code = (string) ($body['code'] ?? ($valid ? 'valid' : 'invalid'));
+        $license = is_array($body['license'] ?? null) ? $body['license'] : [];
+
+        if ($valid) {
+            $bound_domain = DomainNormalizer::normalize((string) ($license['domain'] ?? $domain));
+
+            update_option($this->config->status_option_name(), [
+                'status'               => 'active',
+                'is_trial'             => !empty($license['is_trial']) || strpos($license_key, 'TRIAL-') === 0,
+                'code'                 => $code,
+                'message'              => (string) ($body['message'] ?? '授权有效。'),
+                'domain'               => $bound_domain !== '' ? $bound_domain : $domain,
+                'activation_limit'     => (int) ($license['activation_limit'] ?? ($status['activation_limit'] ?? 1)),
+                'active_domains_count' => (int) ($license['active_domains_count'] ?? ($status['active_domains_count'] ?? 1)),
+                'expires_at'           => array_key_exists('expires_at', $license) ? $license['expires_at'] : ($status['expires_at'] ?? null),
+                'last_verified_at'     => $now,
+                'last_error'           => '',
+                'last_error_at'        => 0,
+                'updated_at'           => gmdate('Y-m-d H:i:s', $now),
+            ]);
+
+            return [
+                'success' => true,
+                'code'    => $code,
+                'message' => (string) ($body['message'] ?? '授权状态已刷新。'),
+                'license' => $license,
+            ];
+        }
+
+        if (in_array($code, self::DEFINITIVE_FAILURE_CODES, true) || $response['status'] === 403 || $response['status'] === 404) {
+            $message = (string) ($body['message'] ?? '授权已失效，请重新激活。');
+            update_option($this->config->status_option_name(), [
+                'status'           => 'inactive',
+                'is_trial'         => strpos($license_key, 'TRIAL-') === 0,
+                'code'             => $code,
+                'message'          => $message,
+                'domain'           => $domain,
+                'expires_at'       => $license['expires_at'] ?? ($status['expires_at'] ?? null),
+                'last_verified_at' => $now,
+                'last_error'       => '',
+                'last_error_at'    => 0,
+                'updated_at'       => gmdate('Y-m-d H:i:s', $now),
+            ]);
+            $this->flush_update_cache();
+
+            return [
+                'success' => false,
+                'code'    => $code,
+                'message' => $message,
+            ];
+        }
+
+        // 其他非预期状态（如 429 限流）仅记录错误，不立即锁死有效授权
+        $message = (string) ($body['message'] ?? '授权刷新暂未成功，请稍后重试。');
+        $status['last_error'] = $message;
+        $status['last_error_at'] = $now;
+        update_option($this->config->status_option_name(), $status);
+
+        return [
+            'success' => false,
+            'code'    => $code,
+            'message' => $message,
+        ];
+    }
+
+    /**
+     * 在 WP-Cron 或后台惰性触发时检查是否需要刷新授权状态（带 transient 防并发锁）。
+     *
+     * @return void
+     */
+    public function maybe_refresh_in_background(): void
+    {
+        if ($this->get_license_key() === '') {
+            return;
+        }
+
+        $status = $this->get_status();
+        if (($status['status'] ?? '') !== 'active') {
+            return;
+        }
+
+        $last_verified_at = (int) ($status['last_verified_at'] ?? 0);
+        if ($last_verified_at > 0 && ($this->now() - $last_verified_at) < $this->config->refresh_interval()) {
+            return;
+        }
+
+        $lock_key = 'wpzhiku_lic_rlock_' . $this->config->field_prefix();
+        if (function_exists('get_transient') && get_transient($lock_key)) {
+            return;
+        }
+
+        if (function_exists('set_transient')) {
+            set_transient($lock_key, 1, 300);
+        }
+
+        $this->refresh();
+    }
+
+    /**
+     * 注册每日定时刷新、后台惰性刷新及插件停用清理钩子。
+     *
+     * @param string $plugin_file 可选插件主文件路径，用于注册停用清理钩子。
+     * @return void
+     */
+    public function register_lifecycle_hooks(string $plugin_file = ''): void
+    {
+        $cron_hook = $this->config->cron_hook_name();
+
+        if (function_exists('add_action')) {
+            add_action($cron_hook, [$this, 'maybe_refresh_in_background']);
+            add_action('admin_init', [$this, 'maybe_refresh_in_background']);
+        }
+
+        if (function_exists('wp_next_scheduled') && function_exists('wp_schedule_event')) {
+            if (!wp_next_scheduled($cron_hook)) {
+                wp_schedule_event($this->now() + 3600, 'daily', $cron_hook);
+            }
+        }
+
+        if ($plugin_file !== '' && function_exists('register_deactivation_hook')) {
+            register_deactivation_hook($plugin_file, [$this, 'clear_scheduled_refresh']);
+        }
+    }
+
+    /**
+     * 清理本插件注册的授权定时刷新任务。
+     *
+     * @return void
+     */
+    public function clear_scheduled_refresh(): void
+    {
+        if (function_exists('wp_clear_scheduled_hook')) {
+            wp_clear_scheduled_hook($this->config->cron_hook_name());
+        }
     }
 
     /**
@@ -310,18 +608,24 @@ class LicenseClient
         $license = is_array($body['license'] ?? null) ? $body['license'] : [];
 
         if ($valid) {
-            $trial_key = strtoupper(trim((string) $body['license_key']));
+            $now = $this->now();
+            $trial_key = DomainNormalizer::normalize_key((string) $body['license_key']);
+            $bound_domain = DomainNormalizer::normalize((string) ($license['domain'] ?? $domain));
+
             update_option($this->config->key_option_name(), $trial_key);
             update_option($this->config->status_option_name(), [
                 'status'               => 'active',
                 'is_trial'             => true,
                 'code'                 => (string) ($body['code'] ?? 'trial_started'),
                 'message'              => (string) ($body['message'] ?? '免费试用已开启。'),
-                'domain'               => (string) ($license['domain'] ?? $domain),
+                'domain'               => $bound_domain !== '' ? $bound_domain : $domain,
                 'activation_limit'     => (int) ($license['activation_limit'] ?? 1),
                 'active_domains_count' => (int) ($license['active_domains_count'] ?? 1),
                 'expires_at'           => $license['expires_at'] ?? null,
-                'updated_at'           => gmdate('Y-m-d H:i:s', $this->now()),
+                'last_verified_at'     => $now,
+                'last_error'           => '',
+                'last_error_at'        => 0,
+                'updated_at'           => gmdate('Y-m-d H:i:s', $now),
             ]);
             $this->flush_update_cache();
 
@@ -342,7 +646,7 @@ class LicenseClient
     }
 
     /**
-     * 向商城服务器解绑当前站点域名。
+     * 向商城服务器解绑当前站点域名，并清除本地授权码防止后续更新检查误发旧码。
      *
      * @return array
      */
@@ -352,7 +656,9 @@ class LicenseClient
         $domain = $this->get_site_domain();
 
         if ($license_key === '' || $domain === '') {
+            delete_option($this->config->key_option_name());
             delete_option($this->config->status_option_name());
+            $this->flush_update_cache();
             return [
                 'success' => true,
                 'code'    => 'cleared',
@@ -379,12 +685,16 @@ class LicenseClient
         $valid = ($response['status'] === 200 && !empty($body['valid'])) || $code === 'domain_not_activated';
 
         if ($valid) {
+            delete_option($this->config->key_option_name());
             update_option($this->config->status_option_name(), [
-                'status'     => 'inactive',
-                'code'       => 'deactivated',
-                'message'    => '当前站点已解绑。',
-                'domain'     => $domain,
-                'updated_at' => gmdate('Y-m-d H:i:s', $this->now()),
+                'status'           => 'inactive',
+                'code'             => 'deactivated',
+                'message'          => '当前站点已解绑。',
+                'domain'           => $domain,
+                'last_verified_at' => $this->now(),
+                'last_error'       => '',
+                'last_error_at'    => 0,
+                'updated_at'       => gmdate('Y-m-d H:i:s', $this->now()),
             ]);
             $this->flush_update_cache();
 
@@ -403,7 +713,7 @@ class LicenseClient
     }
 
     /**
-     * 为 Plugin Update Checker 的更新检查请求追加 domain 与 license_key 参数。
+     * 为 Plugin Update Checker 的更新检查查询参数仅追加非敏感的 domain（不再在 URL 中传递 license_key）。
      *
      * @param array $query_args 现有查询参数。
      * @return array
@@ -411,30 +721,235 @@ class LicenseClient
     public function append_update_query_args(array $query_args): array
     {
         $domain = $this->get_site_domain();
-        $license_key = $this->get_license_key();
 
         if ($domain !== '') {
             $query_args['domain'] = $domain;
         }
 
-        if ($license_key !== '') {
-            $query_args['license_key'] = $license_key;
-        }
+        unset($query_args['license_key'], $query_args['key']);
 
         return $query_args;
     }
 
     /**
-     * 将本客户端直接挂载到 Plugin Update Checker 实例上。
+     * 通过 HTTP 请求头向更新服务器传递授权凭据（仅在当前站点有效激活且非试用时发送）。
      *
-     * @param object $update_checker PUC 更新检查器实例（需提供 addQueryArgFilter 方法）。
+     * @param array $options wp_remote_get 请求参数。
+     * @return array
+     */
+    public function append_update_http_headers(array $options): array
+    {
+        if (!$this->is_active() || $this->is_trial()) {
+            return $options;
+        }
+
+        $headers = isset($options['headers']) && is_array($options['headers']) ? $options['headers'] : [];
+        $domain = $this->get_site_domain();
+        $license_key = $this->get_license_key();
+
+        if ($domain !== '') {
+            $headers['X-Site-Domain'] = $domain;
+        }
+
+        if ($license_key !== '') {
+            $headers['X-License-Key'] = $license_key;
+        }
+
+        $options['headers'] = $headers;
+
+        return $options;
+    }
+
+    /**
+     * 捕获 PUC 请求到的原始 JSON 元数据（包含 sha256 与最新 download_url）。
+     *
+     * @param mixed $info   PUC 解析后的 PluginInfo/Theme_Update 对象。
+     * @param mixed $result wp_remote_get 返回值。
+     * @return mixed
+     */
+    public function capture_update_metadata($info, $result = null)
+    {
+        $raw_body = '';
+
+        if (is_array($result) && isset($result['body']) && is_string($result['body'])) {
+            $raw_body = $result['body'];
+        } elseif (function_exists('wp_remote_retrieve_body') && is_array($result)) {
+            $raw_body = (string) wp_remote_retrieve_body($result);
+        }
+
+        if ($raw_body !== '') {
+            $decoded = json_decode($raw_body, true);
+            if (is_array($decoded)) {
+                $this->last_update_metadata = [
+                    'version'      => (string) ($decoded['version'] ?? ''),
+                    'download_url' => (string) ($decoded['download_url'] ?? ''),
+                    'sha256'       => strtolower(trim((string) ($decoded['sha256'] ?? ''))),
+                ];
+            }
+        }
+
+        return $info;
+    }
+
+    /**
+     * 在 WordPress 执行更新包下载前，重新获取未过期的短期签名链接并校验安装包 SHA-256。
+     *
+     * 挂接 WordPress `upgrader_pre_download` 过滤器。
+     *
+     * @param bool|string|\WP_Error $reply    过滤器已有返回值。
+     * @param string                $package  待下载包 URL。
+     * @param mixed                 $upgrader WP_Upgrader 实例。
+     * @param array                 $hook_extra 附加信息。
+     * @return bool|string|\WP_Error
+     */
+    public function pre_download_package($reply, string $package, $upgrader = null, array $hook_extra = [])
+    {
+        if ($reply !== false || !$this->is_own_download_package($package)) {
+            return $reply;
+        }
+
+        if ($this->update_checker === null || !method_exists($this->update_checker, 'requestInfo')) {
+            return $reply;
+        }
+
+        $this->last_update_metadata = [];
+        $fresh_info = $this->update_checker->requestInfo();
+        $fresh_url = '';
+
+        if (is_object($fresh_info) && !empty($fresh_info->download_url)) {
+            $fresh_url = (string) $fresh_info->download_url;
+        } elseif (!empty($this->last_update_metadata['download_url'])) {
+            $fresh_url = (string) $this->last_update_metadata['download_url'];
+        }
+
+        if ($fresh_url === '') {
+            return $this->make_wp_error(
+                'wpzhiku_update_unauthorized',
+                '当前站点授权无效或已过期，无法获取更新包下载地址。'
+            );
+        }
+
+        $tmp_file = $this->download_file($fresh_url);
+
+        if ($this->is_wp_error_value($tmp_file)) {
+            return $tmp_file;
+        }
+
+        if (!is_string($tmp_file) || $tmp_file === '' || !is_file($tmp_file)) {
+            return $this->make_wp_error('wpzhiku_download_failed', '下载更新包失败。');
+        }
+
+        $expected_sha256 = (string) ($this->last_update_metadata['sha256'] ?? '');
+        if ($expected_sha256 !== '' && preg_match('/^[a-f0-9]{64}$/', $expected_sha256)) {
+            $actual_sha256 = hash_file('sha256', $tmp_file);
+            if ($actual_sha256 === false || !hash_equals($expected_sha256, strtolower($actual_sha256))) {
+                @unlink($tmp_file);
+                return $this->make_wp_error(
+                    'wpzhiku_checksum_mismatch',
+                    '更新包完整性校验（SHA-256）失败，已中止安装。'
+                );
+            }
+        }
+
+        return $tmp_file;
+    }
+
+    /**
+     * 将本客户端挂载到 Plugin Update Checker 实例上（使用请求头传参并接管下载前刷新与校验）。
+     *
+     * @param object $update_checker PUC 更新检查器实例。
      * @return void
      */
     public function attach_to_update_checker($update_checker): void
     {
-        if (is_object($update_checker) && method_exists($update_checker, 'addQueryArgFilter')) {
+        if (!is_object($update_checker)) {
+            return;
+        }
+
+        $this->update_checker = $update_checker;
+
+        if (method_exists($update_checker, 'addQueryArgFilter')) {
             $update_checker->addQueryArgFilter([$this, 'append_update_query_args']);
         }
+
+        if (method_exists($update_checker, 'addHttpRequestArgFilter')) {
+            $update_checker->addHttpRequestArgFilter([$this, 'append_update_http_headers']);
+        }
+
+        if (method_exists($update_checker, 'addResultFilter')) {
+            $update_checker->addResultFilter([$this, 'capture_update_metadata']);
+        }
+
+        if (function_exists('add_filter')) {
+            add_filter('upgrader_pre_download', [$this, 'pre_download_package'], 10, 4);
+        }
+    }
+
+    /**
+     * 判断待下载 URL 是否属于本产品的更新包下载路径。
+     *
+     * @param string $package_url 下载链接。
+     * @return bool
+     */
+    private function is_own_download_package(string $package_url): bool
+    {
+        $path = (string) (function_exists('wp_parse_url')
+            ? wp_parse_url($package_url, PHP_URL_PATH)
+            : parse_url($package_url, PHP_URL_PATH));
+
+        $slug = preg_quote($this->config->product_slug(), '#');
+
+        return (bool) preg_match('#/api/(?:plugin|theme)/download/' . $slug . '/[^/]+/?$#', $path);
+    }
+
+    /**
+     * 下载远程更新包至临时文件。
+     *
+     * @param string $url 下载地址。
+     * @return string|\WP_Error
+     */
+    private function download_file(string $url)
+    {
+        if ($this->downloader !== null) {
+            return call_user_func($this->downloader, $url);
+        }
+
+        if (function_exists('download_url')) {
+            return download_url($url);
+        }
+
+        return $this->make_wp_error('wpzhiku_downloader_unavailable', '当前环境不支持 download_url()。');
+    }
+
+    /**
+     * 构造 WP_Error（离线单测环境无 WP_Error 时回退为异常数组）。
+     *
+     * @param string $code    错误码。
+     * @param string $message 错误信息。
+     * @return mixed
+     */
+    private function make_wp_error(string $code, string $message)
+    {
+        if (class_exists('\WP_Error')) {
+            return new \WP_Error($code, $message);
+        }
+
+        return ['error' => true, 'code' => $code, 'message' => $message];
+    }
+
+    /**
+     * 判断返回值是否为 WP_Error。
+     *
+     * @param mixed $value 待检查值。
+     * @return bool
+     */
+    private function is_wp_error_value($value): bool
+    {
+        if (function_exists('is_wp_error')) {
+            return is_wp_error($value);
+        }
+
+        return is_array($value) && !empty($value['error']);
     }
 
     /**

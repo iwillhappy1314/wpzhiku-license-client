@@ -1,14 +1,16 @@
 <?php
 
-namespace Wenprise\LicenseClient\v1;
+namespace Wenprise\LicenseClient\v2;
 
 /**
- * 插件授权客户端配置对象。
+ * 插件授权客户端配置对象（v2 命名空间，完全兼容 v1 的 option 键名与配置参数）。
  */
 class Config
 {
     public const DEFAULT_API_BASE = 'https://www.wpzhiku.com/wp-json/wpzhiku/v1/licenses';
     public const DEFAULT_ACCOUNT_URL = 'https://www.wpzhiku.com/my-account/licenses/';
+    public const DEFAULT_REFRESH_INTERVAL = 86400;
+    public const DEFAULT_GRACE_PERIOD = 259200;
 
     /** @var string */
     private $product_slug;
@@ -40,21 +42,16 @@ class Config
     /** @var bool */
     private $allow_trial;
 
+    /** @var int */
+    private $refresh_interval;
+
+    /** @var int */
+    private $grace_period;
+
     /**
      * 初始化配置。
      *
-     * @param array $args {
-     *     @type string $product_slug       必填：插件或主题发布 slug（需与 wpzhiku.com 和 api.wpcio.com 一致）。
-     *     @type string $product_name       可选：插件显示名称（用于后台提示文案）。
-     *     @type string $option_prefix      可选：wp_options 键名前缀（默认 wpzhiku_lic_{slug}_）。
-     *     @type string $api_base           可选：授权 REST API 基础地址。
-     *     @type string $account_url        可选：客户自助管理授权页面地址。
-     *     @type string $settings_page_slug 可选：插件设置页的 page 参数值。
-     *     @type string $license_tab_url    可选：授权 Tab 的完整后台地址（默认按 settings_page_slug 拼接）。
-     *     @type string $bypass_constant    可选：本地调试豁免常量名。
-     *     @type string $capability         可选：管理授权所需权限（默认 manage_options）。
-     *     @type bool   $allow_trial        可选：是否显示一键免费试用按钮（默认 true）。
-     * }
+     * @param array $args 配置项数组。
      */
     public function __construct(array $args)
     {
@@ -78,6 +75,12 @@ class Config
         $this->bypass_constant = trim((string) ($args['bypass_constant'] ?? ''));
         $this->capability = trim((string) ($args['capability'] ?? 'manage_options'));
         $this->allow_trial = array_key_exists('allow_trial', $args) ? (bool) $args['allow_trial'] : true;
+        $this->refresh_interval = isset($args['refresh_interval'])
+            ? max(300, (int) $args['refresh_interval'])
+            : self::DEFAULT_REFRESH_INTERVAL;
+        $this->grace_period = isset($args['grace_period'])
+            ? max(0, (int) $args['grace_period'])
+            : self::DEFAULT_GRACE_PERIOD;
     }
 
     /**
@@ -128,6 +131,36 @@ class Config
     public function field_prefix(): string
     {
         return (string) preg_replace('/[^a-z0-9_]+/', '_', strtolower($this->product_slug));
+    }
+
+    /**
+     * 获取后台定时刷新授权状态的 WP-Cron 钩子名。
+     *
+     * @return string
+     */
+    public function cron_hook_name(): string
+    {
+        return 'wpzhiku_lic_daily_refresh_' . $this->field_prefix();
+    }
+
+    /**
+     * 获取定期向服务器校验的间隔（秒，默认 24 小时）。
+     *
+     * @return int
+     */
+    public function refresh_interval(): int
+    {
+        return $this->refresh_interval;
+    }
+
+    /**
+     * 获取网络故障缓冲期（秒，默认 72 小时）。
+     *
+     * @return int
+     */
+    public function grace_period(): int
+    {
+        return $this->grace_period;
     }
 
     /**
