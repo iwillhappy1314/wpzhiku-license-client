@@ -55,3 +55,12 @@ In your settings page's `license` tab:
 $renderer->render_notice();
 $renderer->render_license_card();
 ```
+
+For a native WordPress settings page or tab without a card container, use the same form with the plain layout:
+
+```php
+$renderer->render_notice();
+$renderer->render_license_form();
+```
+
+Both methods render the same license status, nonce, fields and actions. Existing integrations using `render_license_card()` retain their card layout.

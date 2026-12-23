@@ -197,6 +197,27 @@ class SettingsRenderer
      */
     public function render_license_card(): void
     {
+        $this->render_license_settings(true);
+    }
+
+    /**
+     * 在原生设置页面或 Tab 中渲染授权表单，不输出卡片容器。
+     *
+     * @return void
+     */
+    public function render_license_form(): void
+    {
+        $this->render_license_settings(false);
+    }
+
+    /**
+     * 统一渲染授权状态和操作表单，并按需输出卡片容器。
+     *
+     * @param bool $with_card 是否使用卡片容器。
+     * @return void
+     */
+    private function render_license_settings(bool $with_card): void
+    {
         $config = $this->client->config();
         $license_key = $this->client->get_license_key();
         $license_status = $this->client->get_status();
@@ -211,8 +232,10 @@ class SettingsRenderer
         $email_field = $this->trial_email_field_name();
         $op_field = $this->op_field_name();
         ?>
-        <div class="card" style="max-width:800px;margin:0;padding:16px 20px;">
-            <h2 style="margin-top:0;">插件授权设置</h2>
+        <?php if ($with_card) : ?>
+            <div class="card" style="max-width:800px;margin:0;padding:16px 20px;">
+        <?php endif; ?>
+            <h2<?php if ($with_card) : ?> style="margin-top:0;"<?php endif; ?>>插件授权设置</h2>
             <p>
                 状态：
                 <?php if ($is_active && $is_trial) : ?>
@@ -332,7 +355,9 @@ class SettingsRenderer
                     <?php endif; ?>
                 </p>
             </form>
-        </div>
+        <?php if ($with_card) : ?>
+            </div>
+        <?php endif; ?>
         <?php
     }
 

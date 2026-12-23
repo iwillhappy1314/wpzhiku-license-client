@@ -44,6 +44,30 @@ function wp_parse_url(string $url, int $component = -1)
     return parse_url($url, $component);
 }
 
+/** Escape text for the isolated renderer tests. */
+function esc_html(string $value): string
+{
+    return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+}
+
+/** Escape a form attribute. */
+function esc_attr(string $value): string
+{
+    return esc_html($value);
+}
+
+/** Escape a URL in the renderer. */
+function esc_url(string $value): string
+{
+    return esc_html($value);
+}
+
+/** Render a deterministic nonce field for comparing both layouts. */
+function wp_nonce_field(string $action): void
+{
+    echo '<input type="hidden" name="_wpnonce" value="' . esc_attr($action) . '">';
+}
+
 require_once __DIR__ . '/../src/DomainNormalizer.php';
 require_once __DIR__ . '/../src/Config.php';
 require_once __DIR__ . '/../src/LicenseClient.php';
@@ -225,6 +249,7 @@ assert_same(true, $trial['success'], 'start_trial succeeds');
 assert_same('owner@shop.example.com', $captured_payload['customer_email'] ?? '', 'trial sends normalized customer_email');
 assert_same(true, $client->is_active(), 'active during trial');
 assert_same(true, $client->is_trial(), 'is_trial true during trial');
+assert_license_layouts($client, 'trial license');
 assert_same(7, $client->get_remaining_days(), 'remaining days is 7');
 
 // 试用期间不向更新服务器发送授权头
@@ -521,11 +546,32 @@ assert_same(true, $race_client->is_active(), 'new license remains active after s
 // 恢复测试用原授权码以便测试解绑
 $client->activate('WPZK-PAID-1111-2222-3333');
 
+/** Verify that the plain layout uses the same license form as the card. */
+function assert_license_layouts(LicenseClient $client, string $label): void
+{
+    $renderer = new \Wenprise\LicenseClient\v2\SettingsRenderer($client);
+    ob_start();
+    $renderer->render_license_card();
+    $card = ob_get_clean();
+    ob_start();
+    $renderer->render_license_form();
+    $plain = ob_get_clean();
+    assert_same(true, strpos($card, 'class="card"') !== false, $label . ': card layout remains the default');
+    assert_same(false, strpos($plain, 'class="card"') !== false, $label . ': plain layout has no card');
+    preg_match('/<form\b.*?<\/form>/s', $card, $card_form);
+    preg_match('/<form\b.*?<\/form>/s', $plain, $plain_form);
+    assert_same(true, !empty($plain_form[0]), $label . ': plain layout renders the form');
+    assert_same($card_form[0] ?? null, $plain_form[0] ?? null, $label . ': both layouts have identical form fields and actions');
+}
+
+assert_license_layouts($client, 'active license');
+
 // 8. 解绑后清除本地授权码，不再向更新服务器发送凭据（P1-05）
 $deact = $client->deactivate();
 assert_same(true, $deact['success'], 'deactivate succeeds');
 assert_same('', $client->get_license_key(), 'deactivate clears saved license_key');
 assert_same(false, $client->is_active(), 'inactive after deactivate');
+assert_license_layouts($client, 'inactive license');
 $after_deact_headers = $client->append_update_http_headers([]);
 assert_same(false, isset($after_deact_headers['headers']['X-License-Key']), 'no X-License-Key sent after deactivate');
 
