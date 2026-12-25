@@ -159,16 +159,18 @@ class SettingsRenderer
     }
 
     /**
-     * 渲染未激活时的功能锁定提示卡片。
+     * 渲染未激活时的功能锁定提示区域（默认无卡片原生 WordPress 布局，可通过 $options['card'] = true 启用卡片样式）。
      *
-     * @param string $custom_message 可选自定义说明文案。
+     * @param string               $custom_message 可选自定义说明文案。
+     * @param array<string, mixed> $options        渲染选项（如 ['card' => false]）。
      * @return void
      */
-    public function render_locked_card(string $custom_message = ''): void
+    public function render_locked_card(string $custom_message = '', array $options = []): void
     {
         $config = $this->client->config();
         $license_url = $config->license_tab_url();
         $cta = $config->allow_trial() ? '前往激活或开启免费试用' : '前往激活授权';
+        $use_card = !empty($options['card']);
 
         if ($custom_message === '') {
             $custom_message = $this->client->is_expired()
@@ -176,8 +178,8 @@ class SettingsRenderer
                 : sprintf('在完成授权激活前，%s 核心功能不可用。', $config->product_name());
         }
         ?>
-        <div class="card" style="max-width:800px;margin:0;padding:16px 20px;">
-            <h2 style="margin-top:0;">插件尚未激活</h2>
+        <div class="<?php echo $use_card ? 'card' : 'wpzhiku-license-section'; ?>" style="<?php echo $use_card ? 'max-width:800px;margin:0;padding:16px 20px;' : 'max-width:800px;margin:12px 0 0;'; ?>">
+            <h2 style="<?php echo $use_card ? 'margin-top:0;' : ''; ?>">插件尚未激活</h2>
             <p><?php echo esc_html($custom_message); ?></p>
             <?php if ($license_url !== '') : ?>
                 <p>
@@ -191,11 +193,12 @@ class SettingsRenderer
     }
 
     /**
-     * 渲染「插件授权设置」卡片与表单。
+     * 渲染「插件授权设置」表单区域（默认采用无卡片原生 WordPress 设置布局，可通过 $options['card'] = true 启用卡片样式）。
      *
+     * @param array<string, mixed> $options 渲染选项（如 ['card' => false]）。
      * @return void
      */
-    public function render_license_card(): void
+    public function render_license_card(array $options = []): void
     {
         $config = $this->client->config();
         $license_key = $this->client->get_license_key();
@@ -210,9 +213,10 @@ class SettingsRenderer
         $key_field = $this->key_field_name();
         $email_field = $this->trial_email_field_name();
         $op_field = $this->op_field_name();
+        $use_card = !empty($options['card']);
         ?>
-        <div class="card" style="max-width:800px;margin:0;padding:16px 20px;">
-            <h2 style="margin-top:0;">插件授权设置</h2>
+        <div class="<?php echo $use_card ? 'card' : 'wpzhiku-license-section'; ?>" style="<?php echo $use_card ? 'max-width:800px;margin:0;padding:16px 20px;' : 'max-width:800px;margin:12px 0 0;'; ?>">
+            <h2 style="<?php echo $use_card ? 'margin-top:0;' : ''; ?>">插件授权设置</h2>
             <p>
                 状态：
                 <?php if ($is_active && $is_trial) : ?>
