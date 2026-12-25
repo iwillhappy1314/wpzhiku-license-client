@@ -75,6 +75,14 @@ class SettingsRenderer
             $result = $this->client->start_trial($trial_email);
         } elseif ($op === 'deactivate') {
             $result = $this->client->deactivate();
+        } elseif ($op === 'save_telemetry' && $config->allow_telemetry()) {
+            $telemetry_field = $this->telemetry_field_name();
+            $enabled = !empty($_POST[$telemetry_field]);
+            $this->client->telemetry()->set_enabled($enabled);
+            $result = [
+                'success' => true,
+                'message' => $enabled ? '已开启匿名性能与错误诊断上报。' : '已关闭匿名性能与错误诊断上报。',
+            ];
         } else {
             return;
         }
@@ -315,6 +323,36 @@ class SettingsRenderer
                             </td>
                         </tr>
                     <?php endif; ?>
+                    <?php if ($config->allow_telemetry()) : ?>
+                        <?php $telemetry_field = $this->telemetry_field_name(); ?>
+                        <tr>
+                            <th scope="row">性能与错误诊断</th>
+                            <td>
+                                <label for="<?php echo esc_attr($telemetry_field); ?>">
+                                    <input
+                                        type="checkbox"
+                                        id="<?php echo esc_attr($telemetry_field); ?>"
+                                        name="<?php echo esc_attr($telemetry_field); ?>"
+                                        value="1"
+                                        <?php checked($this->client->telemetry()->is_enabled()); ?>
+                                    >
+                                    允许匿名上报本插件的报错与慢耗时统计，帮助快速定位问题
+                                </label>
+                                <button
+                                    type="submit"
+                                    name="<?php echo esc_attr($op_field); ?>"
+                                    value="save_telemetry"
+                                    class="button button-small"
+                                    style="margin-left:8px;"
+                                >
+                                    保存诊断设置
+                                </button>
+                                <p class="description">
+                                    仅采集脱敏后的本插件错误堆栈与执行耗时，绝不采集订单、客户隐私及其他插件数据，可随时关闭。
+                                </p>
+                            </td>
+                        </tr>
+                    <?php endif; ?>
                 </table>
                 <p class="submit" style="margin-top:0;padding-top:0;">
                     <button type="submit" name="<?php echo esc_attr($op_field); ?>" value="activate" class="button button-primary">
@@ -399,6 +437,16 @@ class SettingsRenderer
     private function trial_email_field_name(): string
     {
         return 'wpzhiku_trial_email_' . $this->client->config()->field_prefix();
+    }
+
+    /**
+     * 获取诊断开关复选框字段名。
+     *
+     * @return string
+     */
+    private function telemetry_field_name(): string
+    {
+        return 'wpzhiku_telemetry_' . $this->client->config()->field_prefix();
     }
 
     /**

@@ -43,6 +43,9 @@ class LicenseClient
     /** @var array */
     private $last_update_metadata = [];
 
+    /** @var TelemetryMonitor|null */
+    private $telemetry;
+
     /**
      * 初始化授权客户端。
      *
@@ -61,6 +64,20 @@ class LicenseClient
         $this->http_post = $http_post;
         $this->clock = $clock;
         $this->downloader = $downloader;
+    }
+
+    /**
+     * 获取本插件的轻量性能与错误监控器实例。
+     *
+     * @return TelemetryMonitor
+     */
+    public function telemetry(): TelemetryMonitor
+    {
+        if ($this->telemetry === null) {
+            $this->telemetry = new TelemetryMonitor($this);
+        }
+
+        return $this->telemetry;
     }
 
     /**
@@ -598,10 +615,26 @@ class LicenseClient
         if ($plugin_file !== '' && function_exists('register_deactivation_hook')) {
             register_deactivation_hook($plugin_file, [$this, 'clear_scheduled_refresh']);
         }
+
+        if ($this->config->allow_telemetry()) {
+            $telemetry = $this->telemetry();
+            $telemetry->register($plugin_file);
+            $telemetry_hook = $this->config->telemetry_cron_hook_name();
+
+            if (function_exists('add_action')) {
+                add_action($telemetry_hook, [$telemetry, 'flush']);
+            }
+
+            if (function_exists('wp_next_scheduled') && function_exists('wp_schedule_event')) {
+                if (!wp_next_scheduled($telemetry_hook)) {
+                    wp_schedule_event($this->now() + 1800, 'hourly', $telemetry_hook);
+                }
+            }
+        }
     }
 
     /**
-     * 清理本插件注册的授权定时刷新任务。
+     * 清理本插件注册的授权定时刷新及诊断上报任务。
      *
      * @return void
      */
@@ -609,6 +642,7 @@ class LicenseClient
     {
         if (function_exists('wp_clear_scheduled_hook')) {
             wp_clear_scheduled_hook($this->config->cron_hook_name());
+            wp_clear_scheduled_hook($this->config->telemetry_cron_hook_name());
         }
     }
 
@@ -1397,22 +1431,22 @@ class LicenseClient
     }
 
     /**
-     * 发送 JSON POST 请求到商城授权接口。
+     * 发送 JSON POST 请求到指定完整 URL（供授权接口及诊断上报复用）。
      *
-     * @param string $path    相对路径（如 /activate）。
+     * @param string $url     完整目标 URL。
      * @param array  $payload JSON 请求体。
+     * @param int    $timeout 超时秒数。
      * @return array
      */
-    private function post(string $path, array $payload): array
+    public function post_url(string $url, array $payload, int $timeout = 15): array
     {
-        $url = $this->config->api_base() . $path;
         $args = [
             'headers' => [
                 'Content-Type' => 'application/json',
                 'Accept'       => 'application/json',
             ],
             'body'    => json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-            'timeout' => 15,
+            'timeout' => $timeout,
         ];
 
         if ($this->http_post !== null) {
@@ -1448,6 +1482,18 @@ class LicenseClient
             'body'   => $decoded,
             'error'  => '',
         ];
+    }
+
+    /**
+     * 发送 JSON POST 请求到商城授权接口。
+     *
+     * @param string $path    相对路径（如 /activate）。
+     * @param array  $payload JSON 请求体。
+     * @return array
+     */
+    private function post(string $path, array $payload): array
+    {
+        return $this->post_url($this->config->api_base() . $path, $payload, 15);
     }
 
     /**

@@ -42,6 +42,15 @@ class Config
     /** @var bool */
     private $allow_trial;
 
+    /** @var bool */
+    private $allow_telemetry;
+
+    /** @var bool */
+    private $telemetry_default;
+
+    /** @var string */
+    private $plugin_version;
+
     /** @var int */
     private $refresh_interval;
 
@@ -75,6 +84,9 @@ class Config
         $this->bypass_constant = trim((string) ($args['bypass_constant'] ?? ''));
         $this->capability = trim((string) ($args['capability'] ?? 'manage_options'));
         $this->allow_trial = array_key_exists('allow_trial', $args) ? (bool) $args['allow_trial'] : true;
+        $this->allow_telemetry = array_key_exists('allow_telemetry', $args) ? (bool) $args['allow_telemetry'] : true;
+        $this->telemetry_default = array_key_exists('telemetry_default', $args) ? (bool) $args['telemetry_default'] : false;
+        $this->plugin_version = trim((string) ($args['plugin_version'] ?? ''));
         $this->refresh_interval = isset($args['refresh_interval'])
             ? max(300, (int) $args['refresh_interval'])
             : self::DEFAULT_REFRESH_INTERVAL;
@@ -248,5 +260,78 @@ class Config
     public function allow_trial(): bool
     {
         return $this->allow_trial;
+    }
+
+    /**
+     * 是否允许展示并启用性能与错误诊断功能。
+     *
+     * @return bool
+     */
+    public function allow_telemetry(): bool
+    {
+        return $this->allow_telemetry;
+    }
+
+    /**
+     * 诊断上报开关的默认状态（默认 false，需客户在后台勾选开启）。
+     *
+     * @return bool
+     */
+    public function telemetry_default(): bool
+    {
+        return $this->telemetry_default;
+    }
+
+    /**
+     * 获取当前插件版本号（可选配置项）。
+     *
+     * @return string
+     */
+    public function plugin_version(): string
+    {
+        return $this->plugin_version;
+    }
+
+    /**
+     * 获取保存诊断开关的 wp_options 键名。
+     *
+     * @return string
+     */
+    public function telemetry_option_name(): string
+    {
+        return $this->option_prefix . 'telemetry_enabled';
+    }
+
+    /**
+     * 获取定时异步上报诊断数据的 WP-Cron 钩子名。
+     *
+     * @return string
+     */
+    public function telemetry_cron_hook_name(): string
+    {
+        return 'wpzhiku_lic_telemetry_flush_' . $this->field_prefix();
+    }
+
+    /**
+     * 获取诊断上报 REST 接口完整 URL。
+     *
+     * @return string
+     */
+    public function telemetry_url(): string
+    {
+        $base = $this->api_base();
+        $url = preg_replace('#/licenses$#', '/telemetry/report', $base);
+        if (!is_string($url) || $url === $base) {
+            $url = rtrim($base, '/') . '/telemetry/report';
+        }
+
+        if (function_exists('apply_filters')) {
+            $filtered = apply_filters('wpzhiku_license_client_telemetry_url', $url, $this->product_slug);
+            if (is_string($filtered) && trim($filtered) !== '') {
+                $url = trim($filtered);
+            }
+        }
+
+        return $url;
     }
 }

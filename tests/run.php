@@ -68,8 +68,19 @@ function wp_nonce_field(string $action): void
     echo '<input type="hidden" name="_wpnonce" value="' . esc_attr($action) . '">';
 }
 
+/** Stub WordPress checked() helper for SettingsRenderer tests. */
+function checked($checked, $current = true, bool $display = true): string
+{
+    $result = ((string) $checked === (string) $current) ? " checked='checked'" : '';
+    if ($display) {
+        echo $result;
+    }
+    return $result;
+}
+
 require_once __DIR__ . '/../src/DomainNormalizer.php';
 require_once __DIR__ . '/../src/Config.php';
+require_once __DIR__ . '/../src/TelemetryMonitor.php';
 require_once __DIR__ . '/../src/LicenseClient.php';
 require_once __DIR__ . '/../src/SettingsRenderer.php';
 
@@ -578,6 +589,55 @@ assert_same(false, isset($after_deact_headers['headers']['X-License-Key']), 'no 
 // 9. 异常有效期（安全失败）
 update_option('_jst_license_status', ['status' => 'active', 'expires_at' => 'not-a-date']);
 assert_same(true, $client->is_expired(), 'unparseable expires_at treated as expired');
+
+// 10. 轻量性能与错误监控（TelemetryMonitor）测试
+$telemetry_requests = [];
+$tel_client = new LicenseClient(
+    $config,
+    static function (string $url, array $args) use (&$telemetry_requests): array {
+        $telemetry_requests[] = ['url' => $url, 'body' => json_decode((string) $args['body'], true)];
+        return ['ok' => true, 'status' => 200, 'body' => ['accepted' => true], 'error' => ''];
+    },
+    static fn (): int => $now
+);
+update_option('_jst_license_key', 'WPZK-PAID-1111-2222-3333');
+update_option('_jst_license_status', [
+    'status'           => 'active',
+    'product_slug'     => 'wc-jushuitan-sync',
+    'key_hash'         => hash('sha256', 'WPZK-PAID-1111-2222-3333'),
+    'domain'           => 'shop.example.com',
+    'expires_at'       => null,
+    'last_verified_at' => $now,
+]);
+
+$monitor = $tel_client->telemetry();
+assert_same(false, $monitor->is_enabled(), 'telemetry is disabled by default');
+$monitor->capture_error('error', 'Should be ignored while disabled');
+assert_same([], $monitor->get_buffer()['errors'], 'no errors buffered while telemetry is disabled');
+
+$monitor->set_enabled(true);
+assert_same(true, $monitor->is_enabled(), 'telemetry can be enabled');
+$monitor->capture_error('error', 'Failed for user alice@example.com with key WPZK-PAID-1111-2222-3333', '/var/www/wp-content/plugins/wc-jushuitan-sync/src/Sync.php', 88);
+$monitor->capture_error('error', 'Failed for user alice@example.com with key WPZK-PAID-1111-2222-3333', '/var/www/wp-content/plugins/wc-jushuitan-sync/src/Sync.php', 88);
+$buffered_errors = array_values($monitor->get_buffer()['errors']);
+assert_same(1, count($buffered_errors), 'identical errors deduplicated in local buffer');
+assert_same(2, $buffered_errors[0]['count'] ?? 0, 'deduplicated error increments local count');
+assert_same(false, strpos($buffered_errors[0]['message'] ?? '', 'alice@example.com') !== false, 'email redacted from error message');
+assert_same(false, strpos($buffered_errors[0]['message'] ?? '', 'WPZK-PAID-1111-2222-3333') !== false, 'license key redacted from error message');
+
+$measured = $monitor->measure('sync_order', static fn (): string => 'ok', 100.0);
+assert_same('ok', $measured, 'measure() returns callback result');
+$monitor->record_timing('sync_order', 650.0, 500.0);
+$buffered_metrics = $monitor->get_buffer()['metrics'];
+assert_same(2, $buffered_metrics['sync_order']['sample_count'] ?? 0, 'timing samples aggregated locally');
+assert_same(1, $buffered_metrics['sync_order']['slow_count'] ?? 0, 'slow timing increments slow_count');
+
+$flush_res = $monitor->flush();
+assert_same(true, $flush_res['sent'], 'telemetry flush sends buffered batch');
+assert_same(1, count($telemetry_requests), 'telemetry flush sends 1 HTTP POST request');
+assert_same('https://www.wpzhiku.com/wp-json/wpzhiku/v1/telemetry/report', $telemetry_requests[0]['url'] ?? '', 'telemetry posts to /telemetry/report endpoint');
+assert_same([], $monitor->get_buffer()['errors'], 'buffer cleared after successful flush');
+assert_same([], $monitor->get_buffer()['metrics'], 'metrics buffer cleared after successful flush');
 
 if ($failures > 0) {
     fwrite(STDERR, sprintf("\n%d test(s) failed.\n", $failures));
